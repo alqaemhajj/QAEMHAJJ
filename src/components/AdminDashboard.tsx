@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Pilgrim, HajjPackage, Announcement, AdminUser, CampaignSettings, ActivityLog, PilgrimFeedback, NotificationItem, HajjSeason } from '../types';
 import { defaultCampaignSettings } from '../data/initialData';
-import { Shield, Lock, Search, Download, Trash2, Edit3, CheckCircle2, UserPlus, Users, Bus, Plane, Hotel, Building2, FileSpreadsheet, LogOut, Plus, BookOpen, Package, UserCheck, Key, Settings, Phone, BarChart3, ShieldCheck, Eye, EyeOff, Star, Receipt, UploadCloud, FileCheck, Sparkles, Loader2, AlertCircle, RotateCw, Clock, CreditCard, FileText, CheckCircle, XCircle, Image as ImageIcon, Video, Type, Bold, AlignRight, AlignCenter, Share2, HeartPulse, ChevronDown, Megaphone, Compass, CornerDownLeft, Bell, Gift, FolderArchive, Calendar, Printer, Sliders, Link2, Fingerprint } from 'lucide-react';
+import { Shield, Lock, Search, Download, Trash2, Edit3, CheckCircle2, UserPlus, Users, Bus, Plane, Hotel, Building2, FileSpreadsheet, LogOut, Plus, BookOpen, Package, UserCheck, Key, Settings, Phone, BarChart3, ShieldCheck, Eye, EyeOff, Star, Receipt, UploadCloud, FileCheck, Sparkles, Loader2, AlertCircle, RotateCw, Clock, CreditCard, FileText, CheckCircle, XCircle, Image as ImageIcon, Video, Type, Bold, AlignRight, AlignCenter, Share2, HeartPulse, ChevronDown, Megaphone, Compass, CornerDownLeft, Bell, Gift, FolderArchive, FolderOpen, Calendar, Printer, Sliders, Link2, Fingerprint, Headphones } from 'lucide-react';
 import { DynamicFormTemplate } from '../types/dynamicForms';
 import { DynamicFormBuilderAdmin } from './forms/DynamicFormBuilderAdmin';
 import { extractDynamicReportColumns, getPilgrimCustomFieldEntries } from '../lib/dynamicFormsDb';
@@ -31,6 +31,14 @@ import { AdvisorAdminManager } from './AdvisorAdminManager';
 import { ManasikGuideAdmin } from './religious/ManasikGuideAdmin';
 import { GroupLocationsManager } from './maps/GroupLocationsManager';
 import { CompanionsMahramRosterPanel } from './pilgrims/CompanionsMahramRosterPanel';
+import { PilgrimJourneyFileView, type JourneyDirectoryFilterMode } from './pilgrims/PilgrimJourneyFileView';
+import { CommandCenterDashboard } from './CommandCenterDashboard';
+import { PilgrimServiceCenterView } from './crm/PilgrimServiceCenterView';
+import { OperationsWorkspace } from './operations/OperationsWorkspace';
+import { PilgrimPortalContentManager } from './admin/PilgrimPortalContentManager';
+import { ReportsLibraryWorkspace } from './admin/ReportsLibraryWorkspace';
+import { GovernanceAndBackupWorkspace } from './admin/GovernanceAndBackupWorkspace';
+import type { CommandCenterDrillDownTarget } from '../utils/commandCenterEngine';
 import { MediaDuplicateDecisionModal, SeasonMediaArchiveModal, DuplicateDecisionChoice } from './MediaDuplicateAndArchiveModal';
 import {
   exportAlQaemExcelReport,
@@ -827,6 +835,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const [activeTab, setActiveTab] = useState<
     | 'dashboard'
+    | 'journeyFile'
+    | 'serviceCenter'
+    | 'portalContent'
+    | 'reportsLibrary'
+    | 'groupsOps'
     | 'pilgrims'
     | 'busBoarding'
     | 'flightsList'
@@ -853,8 +866,131 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     | 'knowledgeBase'
     | 'advisorManager'
     | 'activityLog'
+    | 'governanceCenter'
     | 'feedback'
   >((externalActiveTab as any) || 'dashboard');
+  const [selectedJourneyPilgrimId, setSelectedJourneyPilgrimId] = useState<string | null>(null);
+  const [journeyDirectoryFilter, setJourneyDirectoryFilter] =
+    useState<JourneyDirectoryFilterMode>('all');
+  const [journeyFocusTab, setJourneyFocusTab] = useState<
+    | 'personal_contact'
+    | 'booking'
+    | 'finance'
+    | 'documents'
+    | 'transport'
+    | 'housing'
+    | 'group_supervisor'
+    | 'admin_requirements'
+    | 'tasks'
+    | 'service_requests'
+    | 'admin_notes'
+    | 'audit_log'
+    | undefined
+  >(undefined);
+  const openPilgrimJourneyFile = (pilgrimId: string, focusTab?: typeof journeyFocusTab) => {
+    setSelectedJourneyPilgrimId(pilgrimId);
+    setJourneyFocusTab(focusTab);
+    setActiveTab('journeyFile');
+  };
+
+  const handleCommandCenterDrillDown = (target: CommandCenterDrillDownTarget) => {
+    if (target.kind === 'action') {
+      if (target.action === 'register_pilgrim') {
+        openAddNewPilgrimModal(packages[0]?.title || '');
+        return;
+      }
+      if (target.action === 'open_reports') {
+        setActiveTab('reportsLibrary');
+        return;
+      }
+      return;
+    }
+
+    if (target.kind === 'journey_directory') {
+      setSelectedJourneyPilgrimId(null);
+      setJourneyFocusTab(undefined);
+      setJourneyDirectoryFilter(target.directoryFilter);
+      setActiveTab('journeyFile');
+      return;
+    }
+
+    if (target.kind === 'journey_file') {
+      openPilgrimJourneyFile(target.pilgrimId, target.focusTab);
+      return;
+    }
+
+    // Standard module tabs with pre-applied filters + graceful RBAC fallback
+    if (target.tab === 'pilgrims') {
+      if (!canViewPilgrimsModule) {
+        setSelectedJourneyPilgrimId(null);
+        setJourneyDirectoryFilter('all');
+        setActiveTab('journeyFile');
+        return;
+      }
+      setStatusFilter(target.statusFilter || 'all');
+      setPaymentDeclarationFilter(target.paymentDeclarationFilter || 'all');
+      if (typeof target.searchQuery === 'string') setSearchQuery(target.searchQuery);
+      setActiveTab('pilgrims');
+      return;
+    }
+
+    if (target.tab === 'busBoarding') {
+      if (!currentAdminUser?.permissions?.managePilgrims && !isMasterAdmin) {
+        setSelectedJourneyPilgrimId(null);
+        setActiveTab('journeyFile');
+        return;
+      }
+      setBusFilter(target.busFilter || 'all');
+      setActiveTab('busBoarding');
+      return;
+    }
+
+    if (target.tab === 'flightsList') {
+      if (!currentAdminUser?.permissions?.managePilgrims && !isMasterAdmin) {
+        setSelectedJourneyPilgrimId(null);
+        setActiveTab('journeyFile');
+        return;
+      }
+      setFlightFilter(target.flightFilter || 'flight_pilgrims');
+      setActiveTab('flightsList');
+      return;
+    }
+
+    if (target.tab === 'housingList') {
+      if (!currentAdminUser?.permissions?.managePilgrims && !isMasterAdmin) {
+        setSelectedJourneyPilgrimId(null);
+        setActiveTab('journeyFile');
+        return;
+      }
+      setHousingFilter(target.housingFilter || 'all');
+      setActiveTab('housingList');
+      return;
+    }
+
+    if (target.tab === 'paymentsList') {
+      if (!canAccessFinanceMenu) return;
+      setFinanceFilter(target.financeFilter || 'all');
+      setActiveTab('paymentsList');
+      return;
+    }
+
+    if (target.tab === 'serviceCenter') {
+      setActiveTab('serviceCenter');
+      return;
+    }
+
+    if (target.tab === 'groupsOps') {
+      if (!currentAdminUser?.permissions?.managePilgrims && !isMasterAdmin) {
+        setSelectedJourneyPilgrimId(null);
+        setActiveTab('journeyFile');
+        return;
+      }
+      setActiveTab('groupsOps');
+      return;
+    }
+
+    setActiveTab(target.tab as any);
+  };
   const [selectedReligiousUnit, setSelectedReligiousUnit] = useState<ReligiousUnitKey>('dashboard');
   const [expandedMainMenu, setExpandedMainMenu] = useState<
     'pilgrimsGroup' | 'religiousGroup' | 'financeGroup' | 'giftsGroup' | 'settingsGroup' | null
@@ -872,6 +1008,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     if (
       activeTab === 'pilgrims' ||
+      activeTab === 'groupsOps' ||
       activeTab === 'busBoarding' ||
       activeTab === 'flightsList' ||
       activeTab === 'housingList' ||
@@ -895,7 +1032,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       activeTab === 'giftReports'
     ) {
       setExpandedMainMenu('giftsGroup');
-    } else if (activeTab === 'settings' || activeTab === 'seasons' || activeTab === 'formBuilder' || activeTab === 'advisorManager' || activeTab === 'staff' || activeTab === 'activityLog') {
+    } else if (activeTab === 'settings' || activeTab === 'seasons' || activeTab === 'formBuilder' || activeTab === 'advisorManager' || activeTab === 'staff' || activeTab === 'activityLog' || activeTab === 'governanceCenter') {
       setExpandedMainMenu('settingsGroup');
     } else {
       setExpandedMainMenu(null);
@@ -1604,6 +1741,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     const { auth } = await import('../lib/firebase');
     await auth.signOut();
+    safeStorage.removeItem('qaem_admin_session_token');
     setAdminLoggedIn(false);
     setCurrentAdminUser(null);
   };
@@ -2393,6 +2531,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {(() => {
         const isPilgrimsGroupActive =
           activeTab === 'pilgrims' ||
+          activeTab === 'groupsOps' ||
           activeTab === 'busBoarding' ||
           activeTab === 'flightsList' ||
           activeTab === 'housingList' ||
@@ -2409,7 +2548,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           activeTab === 'giftRegistry' ||
           activeTab === 'giftFollowUp' ||
           activeTab === 'giftReports';
-        const isSettingsGroupActive = activeTab === 'settings' || activeTab === 'seasons' || activeTab === 'formBuilder' || activeTab === 'advisorManager' || activeTab === 'staff' || activeTab === 'activityLog';
+        const isSettingsGroupActive = activeTab === 'settings' || activeTab === 'seasons' || activeTab === 'formBuilder' || activeTab === 'advisorManager' || activeTab === 'staff' || activeTab === 'activityLog' || activeTab === 'governanceCenter';
 
         const mainCardBaseClass =
           'w-full min-h-[58px] sm:min-h-[64px] text-right p-3 sm:p-4 rounded-xl sm:rounded-2xl border transition-all duration-200 flex items-center justify-between gap-3 relative overflow-hidden group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0B1221] disabled:opacity-40 disabled:pointer-events-none active:scale-[0.99]';
@@ -2475,10 +2614,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <div className="min-w-0 flex-1">
                       <span className="text-xs sm:text-[15px] font-bold leading-snug block text-white truncate">
-                        لوحة البيانات والإحصائيات
+                        مركز القيادة والتحكم
                       </span>
                       <span className="text-[10px] sm:text-[11px] text-slate-400 font-normal leading-relaxed mt-0.5 hidden xs:block sm:block truncate">
-                        ملخص ومؤشرات مباشرة
+                        مؤشرات التشغيل والتنبيهات
                       </span>
                     </div>
                   </div>
@@ -2490,7 +2629,182 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
 
-              {/* 2. إدارة الحجاج (Main Menu with 5 Sub-Menus) */}
+              {/* 1.5 ملف رحلة الحاج (المرجع الموحد — متاح لجميع الأدوار وفق صلاحيات كل قسم) */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('journeyFile');
+                    setExpandedMainMenu(null);
+                  }}
+                  className={`${mainCardBaseClass} ${
+                    activeTab === 'journeyFile' ? mainCardActiveClass : mainCardDefaultClass
+                  }`}
+                >
+                  {activeTab === 'journeyFile' && (
+                    <span className="absolute right-0 top-2 bottom-2 w-1 bg-amber-400 rounded-l-full" />
+                  )}
+                  <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+                    <div
+                      className={`w-8 h-8 sm:w-11 sm:h-11 rounded-lg sm:rounded-xl flex items-center justify-center shrink-0 border transition-all duration-200 ${
+                        activeTab === 'journeyFile'
+                          ? 'bg-gradient-to-br from-amber-400 to-amber-500 text-slate-950 border-amber-300 shadow-sm'
+                          : 'bg-[#0B1221] text-amber-400/90 border-slate-800 group-hover:border-amber-500/40 group-hover:text-amber-300'
+                      }`}
+                    >
+                      <FolderOpen className="w-4 h-4 sm:w-5 sm:h-5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <span className="text-xs sm:text-[15px] font-bold leading-snug block text-white truncate">
+                        ملف رحلة الحاج
+                      </span>
+                      <span className="text-[10px] sm:text-[11px] text-slate-400 font-normal leading-relaxed mt-0.5 hidden xs:block sm:block truncate">
+                        الملف الموحد، الإنجاز والسجل
+                      </span>
+                    </div>
+                  </div>
+                  {activeTab === 'journeyFile' ? (
+                    <span className="px-1.5 sm:px-2 py-0.5 rounded text-[9px] sm:text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
+                      نشط
+                    </span>
+                  ) : (
+                    <span
+                      className="px-1.5 sm:px-2 py-0.5 rounded-md text-[10px] sm:text-xs font-mono tabular-nums font-bold border bg-[#0B1221] text-amber-300 border-amber-500/30 shrink-0"
+                      title="إجمالي ملفات الحجاج النشطين"
+                    >
+                      {activePilgrims.length}
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {/* 1.75 مركز خدمة الحجاج CRM (تذاكر الاستفسارات والشكاوى والتحويل بين الأقسام) */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('serviceCenter');
+                    setExpandedMainMenu(null);
+                  }}
+                  className={`${mainCardBaseClass} ${
+                    activeTab === 'serviceCenter' ? mainCardActiveClass : mainCardDefaultClass
+                  }`}
+                >
+                  {activeTab === 'serviceCenter' && (
+                    <span className="absolute right-0 top-2 bottom-2 w-1 bg-amber-400 rounded-l-full" />
+                  )}
+                  <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+                    <div
+                      className={`w-8 h-8 sm:w-11 sm:h-11 rounded-lg sm:rounded-xl flex items-center justify-center shrink-0 border transition-all duration-200 ${
+                        activeTab === 'serviceCenter'
+                          ? 'bg-gradient-to-br from-amber-400 to-amber-500 text-slate-950 border-amber-300 shadow-sm'
+                          : 'bg-[#0B1221] text-amber-400/90 border-slate-800 group-hover:border-amber-500/40 group-hover:text-amber-300'
+                      }`}
+                    >
+                      <Headphones className="w-4 h-4 sm:w-5 sm:h-5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <span className="text-xs sm:text-[15px] font-bold leading-snug block text-white truncate">
+                        مركز خدمة الحجاج
+                      </span>
+                      <span className="text-[10px] sm:text-[11px] text-slate-400 font-normal leading-relaxed mt-0.5 hidden xs:block sm:block truncate">
+                        تذاكر الطلبات، الشكاوى، الردود والتحويل
+                      </span>
+                    </div>
+                  </div>
+                  {activeTab === 'serviceCenter' && (
+                    <span className="px-1.5 sm:px-2 py-0.5 rounded text-[9px] sm:text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
+                      نشط
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {/* 1.9 إدارة بوابة رحلتي (الجدول الزمني ودليل الحاج المستهدف) */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('portalContent');
+                    setExpandedMainMenu(null);
+                  }}
+                  className={`${mainCardBaseClass} ${
+                    activeTab === 'portalContent' ? mainCardActiveClass : mainCardDefaultClass
+                  }`}
+                >
+                  {activeTab === 'portalContent' && (
+                    <span className="absolute right-0 top-2 bottom-2 w-1 bg-amber-400 rounded-l-full" />
+                  )}
+                  <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+                    <div
+                      className={`w-8 h-8 sm:w-11 sm:h-11 rounded-lg sm:rounded-xl flex items-center justify-center shrink-0 border transition-all duration-200 ${
+                        activeTab === 'portalContent'
+                          ? 'bg-gradient-to-br from-amber-400 to-amber-500 text-slate-950 border-amber-300 shadow-sm'
+                          : 'bg-[#0B1221] text-amber-400/90 border-slate-800 group-hover:border-amber-500/40 group-hover:text-amber-300'
+                      }`}
+                    >
+                      <BookOpen className="w-4 h-4 sm:w-5 sm:h-5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <span className="text-xs sm:text-[15px] font-bold leading-snug block text-white truncate">
+                        بوابة الحاج والجدول والدليل
+                      </span>
+                      <span className="text-[10px] sm:text-[11px] text-slate-400 font-normal leading-relaxed mt-0.5 hidden xs:block sm:block truncate">
+                        جدول الرحلة ودليل الحاج المستهدف
+                      </span>
+                    </div>
+                  </div>
+                  {activeTab === 'portalContent' && (
+                    <span className="px-1.5 sm:px-2 py-0.5 rounded text-[9px] sm:text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
+                      نشط
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {/* 1.95 مكتبة التقارير الإدارية المتكاملة (25 تقريراً رسمياً + تخصيص وحفظ الإعدادات) */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('reportsLibrary');
+                    setExpandedMainMenu(null);
+                  }}
+                  className={`${mainCardBaseClass} ${
+                    activeTab === 'reportsLibrary' ? mainCardActiveClass : mainCardDefaultClass
+                  }`}
+                >
+                  {activeTab === 'reportsLibrary' && (
+                    <span className="absolute right-0 top-2 bottom-2 w-1 bg-amber-400 rounded-l-full" />
+                  )}
+                  <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+                    <div
+                      className={`w-8 h-8 sm:w-11 sm:h-11 rounded-lg sm:rounded-xl flex items-center justify-center shrink-0 border transition-all duration-200 ${
+                        activeTab === 'reportsLibrary'
+                          ? 'bg-gradient-to-br from-amber-400 to-amber-500 text-slate-950 border-amber-300 shadow-sm'
+                          : 'bg-[#0B1221] text-amber-400/90 border-slate-800 group-hover:border-amber-500/40 group-hover:text-amber-300'
+                      }`}
+                    >
+                      <BarChart3 className="w-4 h-4 sm:w-5 sm:h-5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <span className="text-xs sm:text-[15px] font-bold leading-snug block text-white truncate">
+                        مكتبة التقارير الإدارية
+                      </span>
+                      <span className="text-[10px] sm:text-[11px] text-slate-400 font-normal leading-relaxed mt-0.5 hidden xs:block sm:block truncate">
+                        25 تقريراً رسمياً + Excel & PDF
+                      </span>
+                    </div>
+                  </div>
+                  {activeTab === 'reportsLibrary' && (
+                    <span className="px-1.5 sm:px-2 py-0.5 rounded text-[9px] sm:text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
+                      نشط
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {/* 2. إدارة الحجاج (Main Menu with Sub-Menus) */}
               {canAccessPilgrimsMenu && (
                 <div className="space-y-2">
                   <div>
@@ -2648,6 +2962,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         : 'text-slate-500'
                                     }`}
                                   />
+                                </div>
+                              </button>
+                            )}
+
+                            {/* Sub 1.5: إدارة المجموعات والتشغيل المتكامل */}
+                            {currentAdminUser?.permissions.managePilgrims && (
+                              <button
+                                type="button"
+                                onClick={() => setActiveTab('groupsOps')}
+                                className={`${subCardBaseClass} ${
+                                  activeTab === 'groupsOps' ? subCardActiveClass : subCardDefaultClass
+                                }`}
+                              >
+                                {activeTab === 'groupsOps' && (
+                                  <span className="absolute right-0 top-2 bottom-2 w-1 bg-amber-400 rounded-l-full" />
+                                )}
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
+                                  <div
+                                    className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
+                                      activeTab === 'groupsOps'
+                                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                                        : 'bg-[#090F1D] text-slate-400 border-slate-800 group-hover:text-amber-400'
+                                    }`}
+                                  >
+                                    <Users className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <span className="text-xs sm:text-[13px] font-bold leading-snug block truncate">
+                                      إدارة المجموعات والتشغيل
+                                    </span>
+                                    <span className="text-[10px] text-slate-400 hidden xs:block truncate">
+                                      المجموعات، الاستيراد والكشوف
+                                    </span>
+                                  </div>
                                 </div>
                               </button>
                             )}
@@ -4258,6 +4606,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </span>
                           </button>
                         )}
+
+                        {canManageStaffAndRoles && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('governanceCenter')}
+                            className={`${subCardBaseClass} ${
+                              activeTab === 'governanceCenter' ? subCardActiveClass : subCardDefaultClass
+                            }`}
+                          >
+                            {activeTab === 'governanceCenter' && (
+                              <span className="absolute right-0 top-2 bottom-2 w-1 bg-amber-400 rounded-l-full" />
+                            )}
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <div
+                                className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
+                                  activeTab === 'governanceCenter'
+                                    ? 'bg-amber-500 text-slate-950 border-amber-400'
+                                    : 'bg-[#090F1D] text-slate-400 border-slate-800 group-hover:text-amber-400'
+                                }`}
+                              >
+                                <Lock className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <span className="text-xs sm:text-[13px] font-bold leading-snug block truncate">
+                                  الأمان والنسخ الاحتياطي
+                                </span>
+                                <span className="text-[10px] text-slate-400 hidden xs:block truncate">
+                                  الصلاحيات، فحص الاستعادة وسلامة البيانات
+                                </span>
+                              </div>
+                            </div>
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -4269,31 +4650,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         );
       })()}
 
-      {/* TAB 0: ROLE-SPECIFIC WORKSPACE & ANALYTICS DASHBOARD */}
+      {/* TAB 0: EXECUTIVE COMMAND & CONTROL CENTER + ROLE WORKSPACE */}
       {activeTab === 'dashboard' && (
         <div className="space-y-6">
-          {currentAdminUser && (
-            <RoleDashboardWorkspace
-              currentAdminUser={currentAdminUser}
-              activePilgrims={activePilgrims}
-              packages={packages}
-              announcements={announcements}
-              adminUsers={adminUsers}
-              campaignSettings={campaignSettings}
-              onNavigateTab={(tab) => setActiveTab(tab as any)}
-            />
-          )}
+          <CommandCenterDashboard
+            pilgrims={pilgrims}
+            packages={packages}
+            adminUsers={adminUsers}
+            feedback={feedback}
+            seasons={seasons}
+            campaignSettings={campaignSettings}
+            currentAdminUser={currentAdminUser}
+            onDrillDown={handleCommandCenterDrillDown}
+            onRefreshData={onRefreshData}
+          />
 
-          {(isMasterAdmin || canViewPilgrimsModule || hasFinancePermission) && (
-            <AdminAnalyticsDashboard
-              pilgrims={activePilgrims}
-              packages={packages}
-              announcements={announcements}
-              feedback={feedback}
-              onNavigateTab={(tab) => setActiveTab(tab)}
-              onExportCSV={() => handleExportCSV(activePilgrims, 'الحجاج_المسجلين')}
-            />
-          )}
+          {currentAdminUser &&
+            (normalizeOfficialRole(currentAdminUser.role, currentAdminUser.username) ===
+              'الإشراف الديني' ||
+              normalizeOfficialRole(currentAdminUser.role, currentAdminUser.username) ===
+                'الإشراف الثقافي') && (
+              <RoleDashboardWorkspace
+                currentAdminUser={currentAdminUser}
+                activePilgrims={activePilgrims}
+                packages={packages}
+                announcements={announcements}
+                adminUsers={adminUsers}
+                campaignSettings={campaignSettings}
+                onNavigateTab={(tab) => setActiveTab(tab as any)}
+              />
+            )}
         </div>
       )}
 
@@ -4656,6 +5042,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 }}
                 renderActions={(pilgrim) => (
                   <div className="flex items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openPilgrimJourneyFile(pilgrim.id)}
+                      className="p-2 bg-amber-500/15 text-amber-600 dark:text-amber-300 hover:bg-amber-500 hover:text-slate-950 rounded-xl transition cursor-pointer"
+                      title="فتح ملف رحلة الحاج الموحد"
+                    >
+                      <FolderOpen className="w-4 h-4" />
+                    </button>
                     {pilgrim.status === 'مكتمل الدفع' ? (
                       <button
                         onClick={() => {
@@ -4710,6 +5104,69 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             );
           })()}
         </div>
+      )}
+
+      {/* TAB: PILGRIM JOURNEY FILE (ملف رحلة الحاج الموحد) */}
+      {activeTab === 'journeyFile' && currentAdminUser && (
+        <PilgrimJourneyFileView
+          pilgrims={pilgrims}
+          packages={packages}
+          adminUsers={adminUsers}
+          campaignSettings={campaignSettings}
+          currentAdminUser={currentAdminUser}
+          selectedPilgrimId={selectedJourneyPilgrimId}
+          onSelectPilgrimId={setSelectedJourneyPilgrimId}
+          onUpdatePilgrim={onUpdatePilgrim}
+          initialDirectoryFilter={journeyDirectoryFilter}
+          initialFocusTab={journeyFocusTab}
+          onOpenOfficialReceipt={(pilgrim) => {
+            const seq = pilgrims.findIndex((p) => p.nationalId === pilgrim.nationalId) + 1;
+            setOfficialReceiptPilgrim({
+              ...pilgrim,
+              pilgrimSequenceNumber: seq > 0 ? seq : undefined,
+              membershipNumber:
+                pilgrim.membershipNumber ||
+                `QAEM-1448-${pilgrim.registrationReference || '1001'}`,
+            });
+          }}
+        />
+      )}
+
+      {/* TAB: PILGRIM SERVICE CENTER CRM (مركز خدمة الحجاج) */}
+      {activeTab === 'serviceCenter' && currentAdminUser && (
+        <PilgrimServiceCenterView
+          pilgrims={pilgrims}
+          adminUsers={adminUsers}
+          currentAdminUser={currentAdminUser}
+          onOpenPilgrimJourneyFile={(pilgrimId) => openPilgrimJourneyFile(pilgrimId, 'service_requests')}
+        />
+      )}
+
+      {/* TAB: PILGRIM PORTAL CONTENT (جدول الرحلة ودليل الحاج المستهدف) */}
+      {activeTab === 'portalContent' && currentAdminUser && (
+        <PilgrimPortalContentManager
+          pilgrims={pilgrims}
+          packages={packages}
+          actorName={currentAdminUser.fullName || currentAdminUser.username}
+          seasonYear={getActiveSeasonYear(campaignSettings)}
+        />
+      )}
+
+      {/* TAB: GROUPS & INTERCONNECTED OPERATIONS (إدارة المجموعات والتشغيل) */}
+      {activeTab === 'groupsOps' && currentAdminUser && (currentAdminUser.permissions.managePilgrims || isMasterAdmin) && (
+        <OperationsWorkspace
+          initialSection="groups"
+          pilgrims={pilgrims}
+          packages={packages}
+          adminUsers={adminUsers}
+          currentAdminUser={currentAdminUser}
+          canManageOperations={Boolean(currentAdminUser.permissions.managePilgrims || isMasterAdmin)}
+          onOpenPilgrimJourneyFile={(pilgrimId) => openPilgrimJourneyFile(pilgrimId, 'group_supervisor')}
+          onPilgrimPatched={(pilgrimId, patch) => {
+            const target = pilgrims.find((p) => p.id === pilgrimId);
+            if (target) onUpdatePilgrim({ ...target, ...patch });
+          }}
+        />
       )}
 
       {/* TAB 1.5: EXCLUDED PILGRIMS MANAGEMENT */}
@@ -5264,6 +5721,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         return (
           <div className="space-y-6 animate-fadeIn">
+            {currentAdminUser && (
+              <OperationsWorkspace
+                initialSection="buses"
+                pilgrims={pilgrims}
+                packages={packages}
+                adminUsers={adminUsers}
+                currentAdminUser={currentAdminUser}
+                canManageOperations={Boolean(currentAdminUser.permissions.managePilgrims || isMasterAdmin)}
+                onOpenPilgrimJourneyFile={(pilgrimId) => openPilgrimJourneyFile(pilgrimId, 'transport')}
+                onPilgrimPatched={(pilgrimId, patch) => {
+                  const target = pilgrims.find((p) => p.id === pilgrimId);
+                  if (target) onUpdatePilgrim({ ...target, ...patch });
+                }}
+              />
+            )}
             {/* Header & Unified Segmented Stats (Matches Housing Manifest Style) */}
             <div className="bg-gradient-to-r from-blue-500/10 via-emerald-500/10 to-amber-500/10 border border-blue-500/30 rounded-3xl p-5 sm:p-6 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
               <div className="flex items-start gap-3.5">
@@ -5579,6 +6051,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             );
                           })}
                         </select>
+                        <button
+                          type="button"
+                          onClick={() => openPilgrimJourneyFile(pilgrim.id)}
+                          className="p-1.5 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-300 hover:bg-amber-500 hover:text-slate-950 transition cursor-pointer shrink-0"
+                          title="فتح ملف رحلة الحاج الموحد"
+                        >
+                          <FolderOpen className="w-4 h-4" />
+                        </button>
                       </div>
                     );
                   }}
@@ -5706,6 +6186,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         return (
           <div className="space-y-6 animate-fadeIn">
+            {currentAdminUser && (
+              <OperationsWorkspace
+                initialSection="flights"
+                pilgrims={pilgrims}
+                packages={packages}
+                adminUsers={adminUsers}
+                currentAdminUser={currentAdminUser}
+                canManageOperations={Boolean(currentAdminUser.permissions.managePilgrims || isMasterAdmin)}
+                onOpenPilgrimJourneyFile={(pilgrimId) => openPilgrimJourneyFile(pilgrimId, 'transport')}
+                onPilgrimPatched={(pilgrimId, patch) => {
+                  const target = pilgrims.find((p) => p.id === pilgrimId);
+                  if (target) onUpdatePilgrim({ ...target, ...patch });
+                }}
+              />
+            )}
             {/* Flight Management Header & Unified Segmented Stats (Matches Housing Manifest Style) */}
             <div className="bg-gradient-to-r from-blue-500/10 via-emerald-500/10 to-amber-500/10 border border-blue-500/30 rounded-3xl p-5 sm:p-6 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
               <div className="flex items-start gap-3.5">
@@ -5880,17 +6375,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   }}
                   actionsHeader="إجراء"
                   renderActions={(pilgrim) => (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditModalBusError(null);
-                        setEditingPilgrim(pilgrim);
-                      }}
-                      className="px-3 py-1.5 rounded-xl bg-sky-500/10 hover:bg-sky-500 text-sky-600 dark:text-sky-400 hover:text-white font-bold text-xs transition inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                      <span>تعديل</span>
-                    </button>
+                    <div className="flex items-center justify-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => openPilgrimJourneyFile(pilgrim.id)}
+                        className="p-1.5 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-300 hover:bg-amber-500 hover:text-slate-950 transition cursor-pointer"
+                        title="فتح ملف رحلة الحاج الموحد"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditModalBusError(null);
+                          setEditingPilgrim(pilgrim);
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-sky-500/10 hover:bg-sky-500 text-sky-600 dark:text-sky-400 hover:text-white font-bold text-xs transition inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>تعديل</span>
+                      </button>
+                    </div>
                   )}
                   emptyStateContent={
                     <div className="flex flex-col items-center gap-2">
@@ -5992,6 +6497,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         return (
           <div className="space-y-6 animate-fadeIn">
+            {currentAdminUser && (
+              <OperationsWorkspace
+                initialSection="housing"
+                pilgrims={pilgrims}
+                packages={packages}
+                adminUsers={adminUsers}
+                currentAdminUser={currentAdminUser}
+                canManageOperations={Boolean(currentAdminUser.permissions.managePilgrims || isMasterAdmin)}
+                onOpenPilgrimJourneyFile={(pilgrimId) => openPilgrimJourneyFile(pilgrimId, 'housing')}
+                onPilgrimPatched={(pilgrimId, patch) => {
+                  const target = pilgrims.find((p) => p.id === pilgrimId);
+                  if (target) onUpdatePilgrim({ ...target, ...patch });
+                }}
+              />
+            )}
             {/* Header & Stats Banner */}
             <div className="bg-gradient-to-r from-blue-500/10 via-emerald-500/10 to-amber-500/10 border border-blue-500/30 rounded-3xl p-5 sm:p-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
               <div className="flex items-start gap-3.5">
@@ -6170,14 +6690,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   }}
                   actionsHeader="تعديل الملف"
                   renderActions={(pilgrim) => (
-                    <button
-                      type="button"
-                      onClick={() => setEditingPilgrim(pilgrim)}
-                      className="px-3 py-1.5 rounded-xl bg-blue-500/10 hover:bg-blue-500 text-blue-600 dark:text-blue-400 hover:text-white font-bold text-xs transition inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                      <span>تعديل</span>
-                    </button>
+                    <div className="flex items-center justify-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => openPilgrimJourneyFile(pilgrim.id)}
+                        className="p-1.5 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-300 hover:bg-amber-500 hover:text-slate-950 transition cursor-pointer"
+                        title="فتح ملف رحلة الحاج الموحد"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingPilgrim(pilgrim)}
+                        className="px-3 py-1.5 rounded-xl bg-blue-500/10 hover:bg-blue-500 text-blue-600 dark:text-blue-400 hover:text-white font-bold text-xs transition inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>تعديل</span>
+                      </button>
+                    </div>
                   )}
                   emptyStateContent="لا توجد سجلات مطابقة في كشف السكن حالياً"
                 />
@@ -7279,6 +7809,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           }`}
                         >
                           {isConf ? 'إلغاء التأكيد' : 'تأكيد السداد'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openPilgrimJourneyFile(pilgrim.id)}
+                          className="p-2 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-300 hover:bg-amber-500 hover:text-slate-950 transition cursor-pointer"
+                          title="فتح ملف رحلة الحاج الموحد"
+                        >
+                          <FolderOpen className="w-4 h-4" />
                         </button>
                         <button
                           type="button"
@@ -9580,6 +10118,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           currentAdminUser={currentAdminUser}
           onTodayCountChange={(count) => setTodayActivityLogsCount(count)}
           onOpenPdfReport={(payload) => setOfficialReportModal(payload)}
+        />
+      )}
+
+      {/* TAB 8.5: INTEGRATED OFFICIAL REPORTS LIBRARY (25 تقريراً رسمياً + تخصيص + حفظ الإعدادات) */}
+      {activeTab === 'reportsLibrary' && (
+        <ReportsLibraryWorkspace
+          pilgrims={pilgrims}
+          packages={packages}
+          adminUsers={adminUsers}
+          currentAdminUser={currentAdminUser}
+          activeSeasonYear={activeSeasonRecord?.hijriYear || getActiveSeasonYear(campaignSettings)}
+        />
+      )}
+
+      {/* TAB 8.6: GOVERNANCE, SERVER RBAC & BACKUP/RESTORE VERIFICATION CENTER */}
+      {activeTab === 'governanceCenter' && canManageStaffAndRoles && (
+        <GovernanceAndBackupWorkspace
+          pilgrims={pilgrims}
+          packages={packages}
+          adminUsers={adminUsers}
+          currentAdminUser={currentAdminUser}
+          activeSeasonYear={activeSeasonRecord?.hijriYear || getActiveSeasonYear(campaignSettings)}
         />
       )}
 

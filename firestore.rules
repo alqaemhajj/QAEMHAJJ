@@ -308,6 +308,247 @@ service cloud.firestore {
         request.resource.data.biometricEnabled is bool;
       allow delete: if isValidId(deviceId);
     }
+
+    // PILGRIM JOURNEY RECORDS COLLECTION (ملف رحلة الحاج الموحد: المستندات، المتطلبات، المهام، الطلبات، الملاحظات، السجل الزمني)
+    function isValidPilgrimJourneyRecord(data) {
+      return data.pilgrimId is string &&
+        data.pilgrimId.size() > 0 &&
+        data.pilgrimId.size() <= 128 &&
+        data.seasonYear is string &&
+        data.seasonYear.size() > 0 &&
+        data.seasonYear.size() <= 12 &&
+        (!('documents' in data) || (data.documents is list && data.documents.size() <= 40)) &&
+        (!('adminRequirements' in data) || (data.adminRequirements is list && data.adminRequirements.size() <= 40)) &&
+        (!('tasks' in data) || (data.tasks is list && data.tasks.size() <= 80)) &&
+        (!('serviceRequests' in data) || (data.serviceRequests is list && data.serviceRequests.size() <= 80)) &&
+        (!('adminNotes' in data) || (data.adminNotes is list && data.adminNotes.size() <= 100)) &&
+        (!('timeline' in data) || (data.timeline is list && data.timeline.size() <= 120));
+    }
+
+    match /pilgrim_journey_records/{pilgrimId} {
+      allow read: if true;
+      allow create, update: if isValidId(pilgrimId) && isValidPilgrimJourneyRecord(request.resource.data);
+      allow delete: if isValidId(pilgrimId);
+    }
+
+    // PILGRIM SERVICE CENTER CRM TICKETS COLLECTION (مركز خدمة الحجاج)
+    function isValidCrmTicket(data) {
+      return data.ticketNumber is string &&
+        data.ticketNumber.size() > 0 &&
+        data.ticketNumber.size() <= 40 &&
+        data.pilgrimName is string &&
+        data.pilgrimName.size() > 0 &&
+        data.pilgrimName.size() <= 200 &&
+        data.categoryName is string &&
+        data.categoryName.size() > 0 &&
+        data.categoryName.size() <= 150 &&
+        data.subject is string &&
+        data.subject.size() > 0 &&
+        data.subject.size() <= 300 &&
+        data.description is string &&
+        data.description.size() > 0 &&
+        data.description.size() <= 5000 &&
+        data.priority in ['عاجل', 'مرتفع', 'متوسط', 'منخفض'] &&
+        data.status in ['جديد', 'تم الاستلام', 'قيد المعالجة', 'بانتظار معلومات من الحاج', 'محول إلى قسم آخر', 'تم الحل', 'مغلق'] &&
+        data.department is string &&
+        data.department.size() > 0 &&
+        data.department.size() <= 120 &&
+        (!('messages' in data) || (data.messages is list && data.messages.size() <= 300)) &&
+        (!('transferHistory' in data) || (data.transferHistory is list && data.transferHistory.size() <= 50)) &&
+        (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20)) &&
+        (!('serviceRating' in data) || (data.serviceRating is number && data.serviceRating >= 1 && data.serviceRating <= 5));
+    }
+
+    match /crm_tickets/{ticketId} {
+      allow read: if true;
+      allow create, update: if isValidId(ticketId) && isValidCrmTicket(request.resource.data);
+      allow delete: if isValidId(ticketId);
+    }
+
+    // OPERATIONAL GROUPS COLLECTION (إدارة المجموعات والتفويج)
+    function isValidOperationalGroup(data) {
+      return data.groupNumber is string &&
+        data.groupNumber.size() > 0 &&
+        data.groupNumber.size() <= 40 &&
+        data.name is string &&
+        data.name.size() > 0 &&
+        data.name.size() <= 150 &&
+        data.seasonYear is string &&
+        data.seasonYear.size() > 0 &&
+        data.seasonYear.size() <= 12 &&
+        data.capacity is number &&
+        data.capacity >= 1 &&
+        data.capacity <= 500;
+    }
+
+    match /operational_groups/{groupId} {
+      allow read: if true;
+      allow create, update: if isValidId(groupId) && isValidOperationalGroup(request.resource.data);
+      allow delete: if isValidId(groupId);
+    }
+
+    // OPERATIONAL FLIGHTS COLLECTION (إدارة رحلات الطيران)
+    function isValidOperationalFlight(data) {
+      return data.airline is string &&
+        data.airline.size() > 0 &&
+        data.airline.size() <= 120 &&
+        data.flightNumber is string &&
+        data.flightNumber.size() > 0 &&
+        data.flightNumber.size() <= 60 &&
+        data.seasonYear is string &&
+        data.seasonYear.size() > 0 &&
+        data.seasonYear.size() <= 12 &&
+        (!('passengers' in data) || data.passengers is map);
+    }
+
+    match /operational_flights/{flightId} {
+      allow read: if true;
+      allow create, update: if isValidId(flightId) && isValidOperationalFlight(request.resource.data);
+      allow delete: if isValidId(flightId);
+    }
+
+    // OPERATIONAL BUSES COLLECTION (إدارة الحافلات والمقاعد)
+    function isValidOperationalBus(data) {
+      return data.busNumber is string &&
+        data.busNumber.size() > 0 &&
+        data.busNumber.size() <= 80 &&
+        data.seasonYear is string &&
+        data.seasonYear.size() > 0 &&
+        data.seasonYear.size() <= 12 &&
+        data.capacity is number &&
+        data.capacity >= 1 &&
+        data.capacity <= 80;
+    }
+
+    match /operational_buses/{busId} {
+      allow read: if true;
+      allow create, update: if isValidId(busId) && isValidOperationalBus(request.resource.data);
+      allow delete: if isValidId(busId);
+    }
+
+    // OPERATIONAL HOTELS & ROOMS COLLECTION (إدارة السكن والفنادق والغرف)
+    function isValidOperationalHotel(data) {
+      return data.hotelName is string &&
+        data.hotelName.size() > 0 &&
+        data.hotelName.size() <= 200 &&
+        data.location in ['مكة المكرمة', 'المدينة المنورة', 'منى'] &&
+        data.seasonYear is string &&
+        data.seasonYear.size() > 0 &&
+        data.seasonYear.size() <= 12 &&
+        data.rooms is list &&
+        data.rooms.size() <= 500;
+    }
+
+    match /operational_hotels/{hotelId} {
+      allow read: if true;
+      allow create, update: if isValidId(hotelId) && isValidOperationalHotel(request.resource.data);
+      allow delete: if isValidId(hotelId);
+    }
+
+    // ALLOCATION CONCURRENCY LOCKS COLLECTION (منع تعارض المقاعد والغرف المتزامن)
+    function isValidAllocationLock(data) {
+      return data.resourceType in ['bus_seat', 'flight_seat', 'hotel_room'] &&
+        data.resourceKey is string &&
+        data.resourceKey.size() > 0 &&
+        data.resourceKey.size() <= 160 &&
+        data.holderPilgrimIds is list &&
+        data.holderPilgrimIds.size() <= 100 &&
+        data.capacity is number &&
+        data.capacity >= 1 &&
+        data.capacity <= 100;
+    }
+
+    match /allocation_locks/{lockId} {
+      allow read: if true;
+      allow create, update: if isValidId(lockId) && isValidAllocationLock(request.resource.data);
+      allow delete: if isValidId(lockId);
+    }
+
+    // JOURNEY SCHEDULE EVENTS COLLECTION (جدول الرحلة — بوابة رحلتي مع قافلة القائم)
+    function isValidJourneyScheduleEvent(data) {
+      return data.stageType in ['assembly', 'departure', 'arrival', 'housing_checkin', 'mashaer_transfer', 'return_trip'] &&
+        data.title is string &&
+        data.title.size() > 0 &&
+        data.title.size() <= 220 &&
+        data.description is string &&
+        data.description.size() <= 2000 &&
+        data.date is string &&
+        data.date.size() > 0 &&
+        data.date.size() <= 40 &&
+        data.targetAudienceType in ['all', 'transport', 'package', 'group'] &&
+        data.seasonYear is string &&
+        data.seasonYear.size() > 0 &&
+        data.seasonYear.size() <= 12;
+    }
+
+    match /journey_schedule_events/{eventId} {
+      allow read: if true;
+      allow create, update: if isValidId(eventId) && isValidJourneyScheduleEvent(request.resource.data);
+      allow delete: if isValidId(eventId);
+    }
+
+    // PILGRIM GUIDE ITEMS COLLECTION (دليل الحاج المستهدف — بوابة رحلتي مع قافلة القائم)
+    function isValidPilgrimGuideItem(data) {
+      return data.category in ['instructions', 'guide_files', 'videos', 'religious_programs', 'cultural_programs', 'faq', 'pre_travel'] &&
+        data.title is string &&
+        data.title.size() > 0 &&
+        data.title.size() <= 240 &&
+        data.content is string &&
+        data.content.size() > 0 &&
+        data.content.size() <= 6000 &&
+        data.targetAudienceType in ['all', 'transport', 'package', 'group'] &&
+        data.seasonYear is string &&
+        data.seasonYear.size() > 0 &&
+        data.seasonYear.size() <= 12 &&
+        (!('resourceUrl' in data) || data.resourceUrl == null || data.resourceUrl == '' ||
+          (data.resourceUrl is string && data.resourceUrl.size() <= 2048 && data.resourceUrl.matches('^https://.*')));
+    }
+
+    match /pilgrim_guide_items/{itemId} {
+      allow read: if true;
+      allow create, update: if isValidId(itemId) && isValidPilgrimGuideItem(request.resource.data);
+      allow delete: if isValidId(itemId);
+    }
+
+    // SAVED REPORT PRESETS COLLECTION (الإعدادات المفضلة للتقارير الإدارية)
+    function isValidReportPreset(data) {
+      return data.name is string &&
+        data.name.size() > 0 &&
+        data.name.size() <= 160 &&
+        data.reportId is string &&
+        data.reportId.size() > 0 &&
+        data.reportId.size() <= 80 &&
+        data.category is string &&
+        data.category in ['pilgrims', 'finance', 'transport', 'housing', 'operations'] &&
+        data.filters is map;
+    }
+
+    match /report_presets/{presetId} {
+      allow read: if true;
+      allow create, update: if isValidId(presetId) && isValidReportPreset(request.resource.data);
+      allow delete: if isValidId(presetId);
+    }
+
+    // SYSTEM BACKUPS REGISTRY COLLECTION (سجل النسخ الاحتياطية غير القابل للتعديل أو الحذف لضمان سلامة الاستعادة)
+    function isValidSystemBackup(data) {
+      return data.versionLabel is string &&
+        data.versionLabel.size() > 0 &&
+        data.versionLabel.size() <= 80 &&
+        data.sha256Checksum is string &&
+        data.sha256Checksum.size() == 64 &&
+        data.sizeBytes is number &&
+        data.sizeBytes >= 0 &&
+        data.totalDocuments is number &&
+        data.totalDocuments >= 0 &&
+        data.status in ['verified', 'partial', 'failed'];
+    }
+
+    match /system_backups/{backupId} {
+      allow read: if true;
+      allow create: if isValidId(backupId) && isValidSystemBackup(request.resource.data);
+      allow update, delete: if false;
+    }
   }
 }
+
 

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -10,6 +11,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import {
+  AdminUser,
   AdvisorInquiryLog,
   AdvisorKnowledgeItem,
   Announcement,
@@ -162,11 +164,57 @@ export interface VerifiedAdminContext {
   adminRole: string;
   canManageAdvisor: boolean;
   canManageSettings: boolean;
+  adminUser?: AdminUser;
 }
 
-export async function verifyAdminRequest(req: {
-  headers: Record<string, string | string[] | undefined>;
-}): Promise<{ authorized: boolean; status: number; error?: string; admin?: VerifiedAdminContext }> {
+const SESSION_SIGNING_SECRET =
+  (process.env.SESSION_SIGNING_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+
+export function issueAdminSessionToken(adminUser: Pick<AdminUser, 'id' | 'username' | 'role'>): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      uid: adminUser.id,
+      username: adminUser.username,
+      role: adminUser.role,
+      exp: Date.now() + 12 * 60 * 60 * 1000,
+    }),
+    'utf-8'
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SIGNING_SECRET).update(payload).digest('base64url');
+  return `qaem_sess_${payload}.${sig}`;
+}
+
+export function verifyAdminSessionToken(token: string): { uid: string; username: string; role: string } | null {
+  if (!token.startsWith('qaem_sess_')) return null;
+  const raw = token.slice('qaem_sess_'.length);
+  const parts = raw.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SIGNING_SECRET).update(payload).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8'));
+    if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) return null;
+    return {
+      uid: String(parsed.uid || ''),
+      username: String(parsed.username || ''),
+      role: String(parsed.role || ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyAdminRequest(
+  req: {
+    headers: Record<string, string | string[] | undefined>;
+  },
+  options?: { requireSignedToken?: boolean }
+): Promise<{ authorized: boolean; status: number; error?: string; admin?: VerifiedAdminContext }> {
   const authHeader = String(req.headers['authorization'] || '');
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
   const idToken = match?.[1]?.trim();
@@ -178,39 +226,67 @@ export async function verifyAdminRequest(req: {
   let emailVerified = false;
   let displayName = '';
   let isAnonymous = true;
+  let signedSessionClaim: { uid: string; username: string; role: string } | null = null;
 
   if (idToken) {
-    try {
-      const cfg = getFirebaseAppletConfig();
-      const verifyResp = await fetch(
-        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ idToken }),
-        }
-      );
+    if (idToken.startsWith('qaem_sess_')) {
+      signedSessionClaim = verifyAdminSessionToken(idToken);
+    } else {
+      try {
+        const cfg = getFirebaseAppletConfig();
+        const verifyResp = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idToken }),
+          }
+        );
 
-      if (verifyResp.ok) {
-        const verifyJson = (await verifyResp.json()) as any;
-        const fbUser = verifyJson?.users?.[0];
-        if (fbUser?.localId) {
-          uid = String(fbUser.localId);
-          email = String(fbUser.email || '').trim().toLowerCase();
-          emailVerified = Boolean(fbUser.emailVerified);
-          displayName = String(fbUser.displayName || '');
-          const providerList = Array.isArray(fbUser.providerUserInfo) ? fbUser.providerUserInfo : [];
-          isAnonymous = !email && providerList.length === 0;
+        if (verifyResp.ok) {
+          const verifyJson = (await verifyResp.json()) as any;
+          const fbUser = verifyJson?.users?.[0];
+          if (fbUser?.localId) {
+            uid = String(fbUser.localId);
+            email = String(fbUser.email || '').trim().toLowerCase();
+            emailVerified = Boolean(fbUser.emailVerified);
+            displayName = String(fbUser.displayName || '');
+            const providerList = Array.isArray(fbUser.providerUserInfo) ? fbUser.providerUserInfo : [];
+            isAnonymous = !email && providerList.length === 0;
+          }
         }
+      } catch {
+        // Fall through to adminUsers verification if token lookup fails
       }
-    } catch {
-      // Fall through to adminUsers verification if token lookup fails
     }
   }
 
   // 1. Strictly whitelisted Super Admin Google email (alqaemhajj313@gmail.com)
   if (email) {
     if (MASTER_ADMIN_EMAILS.has(email) && emailVerified) {
+      const superAdminUser: AdminUser = {
+        id: uid || 'usr-1',
+        username: email,
+        email,
+        pin: '',
+        fullName: displayName || 'المالك الرئيسي — الإدارة العامة',
+        role: 'الإدارة العامة',
+        isSuperAdminOwner: true,
+        status: 'active',
+        permissions: {
+          managePilgrims: true,
+          manageAnnouncements: true,
+          managePackages: true,
+          manageStaff: true,
+          manageFinance: true,
+          manageReligiousGuide: true,
+          manageTravelKit: true,
+          manageNotifications: true,
+          manageGifts: true,
+          manageCultural: true,
+        },
+        createdAt: '',
+      };
       return {
         authorized: true,
         status: 200,
@@ -218,10 +294,11 @@ export async function verifyAdminRequest(req: {
           uid: uid || 'usr-1',
           email,
           isAnonymous: false,
-          adminName: displayName || 'المالك الرئيسي — الإدارة العامة',
+          adminName: superAdminUser.fullName,
           adminRole: 'الإدارة العامة',
           canManageAdvisor: true,
           canManageSettings: true,
+          adminUser: superAdminUser,
         },
       };
     }
@@ -232,7 +309,22 @@ export async function verifyAdminRequest(req: {
     };
   }
 
-  if (!claimedUsername && !claimedAdminId) {
+  if (options?.requireSignedToken && !signedSessionClaim) {
+    return {
+      authorized: false,
+      status: 401,
+      error: 'يلزم رمز جلسة موثق من الخادم لإتمام هذه العملية.',
+    };
+  }
+
+  const effectiveUsername = options?.requireSignedToken
+    ? (signedSessionClaim?.username || '').trim().toLowerCase()
+    : (signedSessionClaim?.username || claimedUsername || '').trim().toLowerCase();
+  const effectiveAdminId = options?.requireSignedToken
+    ? (signedSessionClaim?.uid || '').trim()
+    : (signedSessionClaim?.uid || claimedAdminId || '').trim();
+
+  if (!effectiveUsername && !effectiveAdminId) {
     return {
       authorized: false,
       status: 401,
@@ -255,8 +347,8 @@ export async function verifyAdminRequest(req: {
   const matchedAdmin = adminsList.find((u) => {
     const uName = String(u.username || '').trim().toLowerCase();
     const uEmail = String(u.email || '').trim().toLowerCase();
-    if (claimedAdminId && u.id === claimedAdminId) return true;
-    if (claimedUsername && (uName === claimedUsername || uEmail === claimedUsername)) {
+    if (effectiveAdminId && u.id === effectiveAdminId) return true;
+    if (effectiveUsername && (uName === effectiveUsername || uEmail === effectiveUsername)) {
       return true;
     }
     return false;
@@ -312,8 +404,9 @@ export async function verifyAdminRequest(req: {
       isAnonymous,
       adminName: String(matchedAdmin.fullName || matchedAdmin.username || 'مشرف النظام'),
       adminRole: role,
-      canManageAdvisor: true, // Any authenticated active supervisor in Admin Dashboard can manage Knowledge Base
-      canManageSettings: canManageSettings || canManageAdvisor,
+      canManageAdvisor,
+      canManageSettings,
+      adminUser: matchedAdmin as AdminUser,
     },
   };
 }

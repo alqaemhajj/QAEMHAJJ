@@ -555,8 +555,76 @@ export function canPerformOperation(
   const detailed = getEffectiveDetailedPermissions(user, roleTemplates);
   const mod = detailed[moduleId];
   if (!mod) return false;
+  // Never silently grant an operation that is explicitly set to false
+  if (mod[operation] === false) return false;
+  if (mod[operation] === true) return true;
   if (mod.manage && operation !== 'delete') return true;
-  return Boolean(mod[operation]);
+  return false;
+}
+
+export type SeparatedGovernanceCapability =
+  | 'view'
+  | 'create'
+  | 'edit'
+  | 'delete'
+  | 'approve'
+  | 'export'
+  | 'manage_users'
+  | 'view_audit_logs';
+
+export const GOVERNANCE_CAPABILITY_LABELS: Record<SeparatedGovernanceCapability, string> = {
+  view: 'مشاهدة',
+  create: 'إضافة',
+  edit: 'تعديل',
+  delete: 'حذف',
+  approve: 'اعتماد',
+  export: 'تصدير',
+  manage_users: 'إدارة المستخدمين',
+  view_audit_logs: 'الاطلاع على السجلات',
+};
+
+export function canManageUsers(
+  user: AdminUser | null | undefined,
+  roleTemplates?: Partial<Record<OfficialAdminRole, DetailedPermissionsMap>>
+): boolean {
+  if (!user || user.status === 'suspended') return false;
+  if (isGeneralAdminUser(user)) return true;
+  const detailed = getEffectiveDetailedPermissions(user, roleTemplates);
+  return Boolean(detailed.staff_system?.manage || (detailed.staff_system?.create && detailed.staff_system?.edit));
+}
+
+export function canViewAuditLogs(
+  user: AdminUser | null | undefined,
+  roleTemplates?: Partial<Record<OfficialAdminRole, DetailedPermissionsMap>>
+): boolean {
+  if (!user || user.status === 'suspended') return false;
+  if (isGeneralAdminUser(user)) return true;
+  const detailed = getEffectiveDetailedPermissions(user, roleTemplates);
+  return Boolean(detailed.staff_system?.view);
+}
+
+export function canManageBackups(user: AdminUser | null | undefined): boolean {
+  if (!user || user.status === 'suspended') return false;
+  return isGeneralAdminUser(user);
+}
+
+/**
+ * Unified server & client authorization evaluator across all 8 separated capabilities.
+ */
+export function canPerformGovernanceCapability(
+  user: AdminUser | null | undefined,
+  moduleId: PermissionModuleId,
+  capability: SeparatedGovernanceCapability,
+  roleTemplates?: Partial<Record<OfficialAdminRole, DetailedPermissionsMap>>
+): boolean {
+  if (!user || user.status === 'suspended') return false;
+  if (capability === 'manage_users') {
+    return canManageUsers(user, roleTemplates);
+  }
+  if (capability === 'view_audit_logs') {
+    return canViewAuditLogs(user, roleTemplates);
+  }
+  return canPerformOperation(user, moduleId, capability, roleTemplates);
 }
 
 /**
@@ -698,3 +766,12 @@ export function summarizePermissionsForAudit(detailed: DetailedPermissionsMap): 
   }
   return parts.length > 0 ? parts.join(' | ') : 'لا توجد صلاحيات مفعلة';
 }
+
+export const OFFICIAL_ADMIN_ROLES: OfficialAdminRole[] = OFFICIAL_ROLES.map((r) => r.id);
+
+export function getDefaultDetailedPermissionsForRole(role: OfficialAdminRole): DetailedPermissionsMap {
+  const base = DEFAULT_ROLE_PERMISSIONS[role] || DEFAULT_ROLE_PERMISSIONS['الإشراف الثقافي'];
+  return JSON.parse(JSON.stringify(base)) as DetailedPermissionsMap;
+}
+
+

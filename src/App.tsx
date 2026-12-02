@@ -43,9 +43,12 @@ import { MASTER_DEFAULT_PIN_HASH } from './utils/pinAuth';
 import { DynamicFormTemplate } from './types/dynamicForms';
 import { subscribeToDynamicForms } from './lib/dynamicFormsDb';
 import { safeStorage } from './utils/safeStorage';
+import { appendPilgrimJourneyTimelineEvent } from './lib/pilgrimJourneyClient';
 import { fetchWithTimeout } from './utils/safeFetch';
 import { recordNewDeviceSecurityAlert, verifyCurrentDeviceTrust } from './utils/trustedDevices';
 import type { AdminAuthMethod } from './components/AdminAuthGate';
+import { detectAutomatedPilgrimNotifications } from './utils/pilgrimPortalEngine';
+import { dispatchAutomatedNotificationsForPilgrim } from './lib/pilgrimExperienceDb';
 
 export default function App() {
   const [currentView, setCurrentView] = useState('home');
@@ -739,6 +742,33 @@ export default function App() {
       target: `الحاج: ${updated.firstName} ${updated.lastName} (${updated.nationalId})`,
       details: `الحالة: ${updated.status}${rejectionSummary} | الباقة: ${updated.selectedPackage || 'التسجيل العام'} | سكن مكة: ${updated.roomNumberMakkah || updated.roomNumber || '—'} | سكن المدينة: ${updated.roomNumberMadinah || '—'} | تسكين منى: ${updated.roomNumberMina || '—'} | الباص: ${updated.busNumber || '—'} | الطيران: ${updated.flightNumberOutbound || '—'}`,
     });
+
+    // Cross-department sync: record chronological event in the unified Pilgrim Journey File automatically
+    const journeyCategory = isFinancialChange
+      ? 'finance'
+      : changes.some((c) => c.includes('الباص') || c.includes('الطيران') || c.includes('مقعد'))
+      ? 'transport'
+      : changes.some((c) => c.includes('سكن') || c.includes('تسكين'))
+      ? 'housing'
+      : changes.some((c) => c.includes('الحالة') || c.includes('الباقة'))
+      ? 'booking'
+      : 'system';
+
+    const actor = getActorMeta();
+    void appendPilgrimJourneyTimelineEvent({
+      pilgrim: updated,
+      category: journeyCategory,
+      title: changes.length > 0 ? changes.join(' + ') : 'تحديث بيانات الحاج من أقسام النظام',
+      details: `الباقة: ${updated.selectedPackage || 'التسجيل العام'} | الباص: ${updated.busNumber || '—'} | سكن مكة: ${updated.roomNumberMakkah || updated.roomNumber || '—'}`,
+      actorName: actor.adminName,
+      actorRole: actor.userRole,
+    });
+
+    // Automated event-driven pilgrim notifications (اعتماد الحجز، التذكرة، الطيران، الحافلة، السكن، التجمع، استكمال البيانات)
+    const autoNotificationDrafts = detectAutomatedPilgrimNotifications(prev, updated);
+    if (autoNotificationDrafts.length > 0) {
+      void dispatchAutomatedNotificationsForPilgrim(updated, autoNotificationDrafts);
+    }
   };
 
   const handleDeletePilgrim = async (id: string) => {
@@ -1065,13 +1095,14 @@ export default function App() {
     }
     // If client SDK write failed due to quota/network, attempt verified admin REST write via /api/settings/campaign
     try {
-      const token = await auth.currentUser?.getIdToken().catch(() => '');
+      const fbToken = await auth.currentUser?.getIdToken().catch(() => '');
+      const sessToken = fbToken || (typeof window !== 'undefined' ? window.localStorage.getItem('qaem_admin_session_token') || '' : '');
       const resp = await fetchWithTimeout('/api/settings/campaign', {
         method: 'PUT',
         timeoutMs: 8000,
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(sessToken ? { Authorization: `Bearer ${sessToken}` } : {}),
         },
         body: JSON.stringify({ data: settings }),
       });
@@ -1240,6 +1271,7 @@ export default function App() {
           <PilgrimPortal
             pilgrims={pilgrims}
             packages={packages}
+            announcements={announcements}
             campaignSettings={campaignSettings}
           />
         )}

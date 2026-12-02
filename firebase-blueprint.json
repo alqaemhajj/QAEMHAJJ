@@ -81,7 +81,13 @@
         "vaccinationCompleted": { "type": "boolean" },
         "vaccinationDate": { "type": "string", "maxLength": 20 },
         "vaccinationDateHijri": { "type": "string", "maxLength": 20 },
-        "vaccinationReportedAt": { "type": "string", "maxLength": 40 }
+        "vaccinationReportedAt": { "type": "string", "maxLength": 40 },
+        "fileNumber": { "type": "string", "maxLength": 40 },
+        "groupNumber": { "type": "string", "maxLength": 40 },
+        "groupName": { "type": "string", "maxLength": 120 },
+        "assignedSupervisorId": { "type": "string", "maxLength": 128 },
+        "assignedSupervisorName": { "type": "string", "maxLength": 150 },
+        "journeyStage": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "createdAt", "firstName", "lastName", "nationalId", "mobile", "registrationReference"]
     },
@@ -661,6 +667,243 @@
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "nationalId", "completedRitualIds"]
+    },
+    "PilgrimJourneyRecord": {
+      "title": "Pilgrim Journey Record",
+      "description": "Operational journey record linked 1:1 with a Pilgrim document storing documents checklist, administrative requirements, tasks, customer service requests, administrative notes, and chronological timeline without duplicating core pilgrim fields",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "pilgrimId": { "type": "string", "maxLength": 128 },
+        "seasonYear": { "type": "string", "maxLength": 12 },
+        "documents": { "type": "array" },
+        "adminRequirements": { "type": "array" },
+        "tasks": { "type": "array" },
+        "serviceRequests": { "type": "array" },
+        "adminNotes": { "type": "array" },
+        "timeline": { "type": "array" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "pilgrimId", "seasonYear"]
+    },
+    "CrmTicket": {
+      "title": "CRM Service Ticket",
+      "description": "Pilgrim Service Center ticket with sequential append-only message history, department transfer audit trail, and optional admin-approved SLA tracking",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ticketNumber": { "type": "string", "maxLength": 40 },
+        "pilgrimId": { "type": "string", "maxLength": 128 },
+        "pilgrimNationalId": { "type": "string", "maxLength": 20 },
+        "pilgrimFileNumber": { "type": "string", "maxLength": 60 },
+        "pilgrimName": { "type": "string", "maxLength": 200 },
+        "pilgrimMobile": { "type": "string", "maxLength": 40 },
+        "seasonYear": { "type": "string", "maxLength": 12 },
+        "categoryId": { "type": "string", "maxLength": 80 },
+        "categoryName": { "type": "string", "maxLength": 150 },
+        "subject": { "type": "string", "maxLength": 300 },
+        "description": { "type": "string", "maxLength": 5000 },
+        "priority": { "type": "string", "enum": ["عاجل", "مرتفع", "متوسط", "منخفض"] },
+        "department": { "type": "string", "maxLength": 120 },
+        "assignedToId": { "type": "string", "maxLength": 128 },
+        "assignedToName": { "type": "string", "maxLength": 150 },
+        "status": {
+          "type": "string",
+          "enum": ["جديد", "تم الاستلام", "قيد المعالجة", "بانتظار معلومات من الحاج", "محول إلى قسم آخر", "تم الحل", "مغلق"]
+        },
+        "createdByType": { "type": "string", "enum": ["pilgrim", "staff"] },
+        "createdByName": { "type": "string", "maxLength": 200 },
+        "messages": { "type": "array" },
+        "transferHistory": { "type": "array" },
+        "attachments": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "serviceRating": { "type": "number", "minimum": 1, "maximum": 5 },
+        "serviceRatingComment": { "type": "string", "maxLength": 1000 }
+      },
+      "required": ["id", "ticketNumber", "pilgrimName", "categoryName", "subject", "description", "priority", "department", "status", "createdAt"]
+    },
+    "OperationalGroup": {
+      "title": "Operational Group",
+      "description": "Pilgrim group with number, name, season, package, supervisor, capacity, and transfer audit trail",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "groupNumber": { "type": "string", "maxLength": 40 },
+        "name": { "type": "string", "maxLength": 150 },
+        "seasonYear": { "type": "string", "maxLength": 12 },
+        "packageTitle": { "type": "string", "maxLength": 200 },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "supervisorName": { "type": "string", "maxLength": 150 },
+        "capacity": { "type": "number" },
+        "transferLogs": { "type": "array" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "groupNumber", "name", "seasonYear", "capacity"]
+    },
+    "OperationalFlight": {
+      "title": "Operational Flight",
+      "description": "Scheduled flight record linked to multiple pilgrims with individual ticket and seat assignments",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "airline": { "type": "string", "maxLength": 120 },
+        "flightNumber": { "type": "string", "maxLength": 60 },
+        "returnFlightNumber": { "type": "string", "maxLength": 60 },
+        "direction": { "type": "string", "enum": ["ذهاب", "عودة", "ذهاب وعودة"] },
+        "departureDate": { "type": "string", "maxLength": 30 },
+        "departureTime": { "type": "string", "maxLength": 30 },
+        "departureAirport": { "type": "string", "maxLength": 120 },
+        "arrivalAirport": { "type": "string", "maxLength": 120 },
+        "defaultBaggage": { "type": "string", "maxLength": 120 },
+        "passengers": { "type": "object" },
+        "seasonYear": { "type": "string", "maxLength": 12 },
+        "notes": { "type": "string", "maxLength": 1000 }
+      },
+      "required": ["id", "airline", "flightNumber", "seasonYear"]
+    },
+    "OperationalBus": {
+      "title": "Operational Bus",
+      "description": "Fleet bus record with seat capacity, driver, supervisor, assembly point, and linked group",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "busNumber": { "type": "string", "maxLength": 80 },
+        "capacity": { "type": "number" },
+        "driverName": { "type": "string", "maxLength": 150 },
+        "driverPhone": { "type": "string", "maxLength": 40 },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "supervisorName": { "type": "string", "maxLength": 150 },
+        "linkedGroupNumber": { "type": "string", "maxLength": 60 },
+        "assemblyPoint": { "type": "string", "maxLength": 250 },
+        "departureDateTime": { "type": "string", "maxLength": 60 },
+        "seasonYear": { "type": "string", "maxLength": 12 }
+      },
+      "required": ["id", "busNumber", "capacity", "seasonYear"]
+    },
+    "OperationalHotel": {
+      "title": "Operational Hotel",
+      "description": "Hotel/camp housing property containing structured buildings, floors, and rooms with capacity and check-in/out schedule",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "hotelName": { "type": "string", "maxLength": 200 },
+        "location": { "type": "string", "enum": ["مكة المكرمة", "المدينة المنورة", "منى"] },
+        "buildingName": { "type": "string", "maxLength": 150 },
+        "managerName": { "type": "string", "maxLength": 150 },
+        "checkInDate": { "type": "string", "maxLength": 30 },
+        "checkOutDate": { "type": "string", "maxLength": 30 },
+        "seasonYear": { "type": "string", "maxLength": 12 },
+        "rooms": { "type": "array" }
+      },
+      "required": ["id", "hotelName", "location", "seasonYear", "rooms"]
+    },
+    "AllocationLockRecord": {
+      "title": "Allocation Concurrency Lock",
+      "description": "Deterministic transactional lock preventing concurrent duplicate seat or room assignments across admins",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "resourceType": { "type": "string", "enum": ["bus_seat", "flight_seat", "hotel_room"] },
+        "resourceKey": { "type": "string", "maxLength": 160 },
+        "holderPilgrimIds": { "type": "array", "items": { "type": "string" } },
+        "capacity": { "type": "number" },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string", "maxLength": 150 }
+      },
+      "required": ["id", "resourceType", "resourceKey", "holderPilgrimIds", "capacity"]
+    },
+    "JourneyScheduleEvent": {
+      "title": "Journey Schedule Event",
+      "description": "Admin-managed pilgrim journey schedule milestone covering assembly, departure, arrival, housing check-in, mashaer transfer, and return trip with audience targeting",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "stageType": {
+          "type": "string",
+          "enum": ["assembly", "departure", "arrival", "housing_checkin", "mashaer_transfer", "return_trip"]
+        },
+        "title": { "type": "string", "maxLength": 220 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "date": { "type": "string", "maxLength": 40 },
+        "hijriDate": { "type": "string", "maxLength": 60 },
+        "time": { "type": "string", "maxLength": 40 },
+        "location": { "type": "string", "maxLength": 250 },
+        "targetAudienceType": { "type": "string", "enum": ["all", "transport", "package", "group"] },
+        "targetAudienceValue": { "type": "string", "maxLength": 200 },
+        "order": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "seasonYear": { "type": "string", "maxLength": 12 },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string", "maxLength": 150 }
+      },
+      "required": ["id", "stageType", "title", "date", "targetAudienceType", "seasonYear"]
+    },
+    "PilgrimGuideItem": {
+      "title": "Pilgrim Guide Item",
+      "description": "Targeted pilgrim guide post across 7 categories with HTTPS-only resource links and audience targeting",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "category": {
+          "type": "string",
+          "enum": ["instructions", "guide_files", "videos", "religious_programs", "cultural_programs", "faq", "pre_travel"]
+        },
+        "title": { "type": "string", "maxLength": 240 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "content": { "type": "string", "maxLength": 6000 },
+        "resourceUrl": { "type": "string", "format": "uri", "maxLength": 2048 },
+        "resourceLabel": { "type": "string", "maxLength": 120 },
+        "targetAudienceType": { "type": "string", "enum": ["all", "transport", "package", "group"] },
+        "targetAudienceValue": { "type": "string", "maxLength": 200 },
+        "isPinned": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "seasonYear": { "type": "string", "maxLength": 12 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string", "maxLength": 150 }
+      },
+      "required": ["id", "category", "title", "content", "targetAudienceType", "seasonYear"]
+    },
+    "SavedReportPreset": {
+      "title": "Saved Report Preset",
+      "description": "Admin-saved report filter, column selection, and display configuration preset for the 25-report official library",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "reportId": { "type": "string", "maxLength": 80 },
+        "category": { "type": "string", "enum": ["pilgrims", "finance", "transport", "housing", "operations"] },
+        "filters": { "type": "object" },
+        "createdBy": { "type": "string", "maxLength": 150 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "reportId", "category", "filters"]
+    },
+    "SystemBackupRecord": {
+      "title": "System Backup Record",
+      "description": "Immutable SHA-256 verified backup registry entry supporting multi-version retention and non-destructive sandbox restore verification",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "versionLabel": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 150 },
+        "createdByRole": { "type": "string", "maxLength": 100 },
+        "triggerType": { "type": "string", "enum": ["manual", "scheduled", "pre_release"] },
+        "seasonYear": { "type": "string", "maxLength": 12 },
+        "sha256Checksum": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "sizeBytes": { "type": "number" },
+        "totalCollections": { "type": "number" },
+        "totalDocuments": { "type": "number" },
+        "collectionCounts": { "type": "object" },
+        "failedCollections": { "type": "array", "items": { "type": "string" } },
+        "status": { "type": "string", "enum": ["verified", "partial", "failed"] },
+        "notes": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["id", "versionLabel", "sha256Checksum", "sizeBytes", "totalDocuments", "status"]
     }
   },
   "firestore": {
@@ -767,6 +1010,50 @@
     "trusted_devices/{deviceId}": {
       "schema": "TrustedDevice",
       "description": "Cryptographically verified trusted devices per admin/staff account with optional WebAuthn biometric binding"
+    },
+    "pilgrim_journey_records/{pilgrimId}": {
+      "schema": "PilgrimJourneyRecord",
+      "description": "Unified operational Pilgrim Journey records linked 1:1 with pilgrims/{pilgrimId} (zero data duplication)"
+    },
+    "crm_tickets/{ticketId}": {
+      "schema": "CrmTicket",
+      "description": "Pilgrim Service Center CRM tickets linked to Pilgrim Journey records"
+    },
+    "operational_groups/{groupId}": {
+      "schema": "OperationalGroup",
+      "description": "Managed Hajj operational groups with supervisor, package, and capacity"
+    },
+    "operational_flights/{flightId}": {
+      "schema": "OperationalFlight",
+      "description": "Managed flights registry linked to air pilgrims"
+    },
+    "operational_buses/{busId}": {
+      "schema": "OperationalBus",
+      "description": "Managed fleet buses with visual seat maps and linked groups"
+    },
+    "operational_hotels/{hotelId}": {
+      "schema": "OperationalHotel",
+      "description": "Managed hotels, buildings, floors, and rooms for Makkah, Madinah, and Mina"
+    },
+    "allocation_locks/{lockId}": {
+      "schema": "AllocationLockRecord",
+      "description": "Atomic transaction locks preventing concurrent duplicate bus/flight seats and housing overlaps"
+    },
+    "journey_schedule_events/{eventId}": {
+      "schema": "JourneyScheduleEvent",
+      "description": "Admin-managed journey schedule milestones for «رحلتي مع قافلة القائم»"
+    },
+    "pilgrim_guide_items/{itemId}": {
+      "schema": "PilgrimGuideItem",
+      "description": "Audience-targeted pilgrim guide posts, files, videos, programs, and FAQs"
+    },
+    "report_presets/{presetId}": {
+      "schema": "SavedReportPreset",
+      "description": "Saved custom report filters and selected columns for administrative reports"
+    },
+    "system_backups/{backupId}": {
+      "schema": "SystemBackupRecord",
+      "description": "Immutable SHA-256 checksummed system backup registry entries"
     }
   }
 }

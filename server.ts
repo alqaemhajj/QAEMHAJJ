@@ -4,6 +4,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { registerPilgrimJourneyRoutes } from './src/server/pilgrimJourneyApi';
+import { registerGovernanceRoutes, recordServerAuditEvent } from './src/server/governanceApi';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -508,9 +510,28 @@ async function startServer() {
 
   const handleSaveCampaignSettings = async (req: express.Request, res: express.Response) => {
     try {
-      const authCheck = await verifyAdminRequest(req);
+      const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
       if (!authCheck.authorized || !authCheck.admin) {
+        await recordServerAuditEvent({
+          admin: null,
+          category: 'الأمان والمصادقة',
+          action: 'رفض محاولة تعديل إعدادات القافلة بدون جلسة موثقة',
+          target: '/api/settings/campaign',
+          details: authCheck.error,
+          result: 'مرفوض أمنياً',
+        });
         res.status(authCheck.status).json({ error: authCheck.error });
+        return;
+      }
+      if (!authCheck.admin.canManageSettings) {
+        await recordServerAuditEvent({
+          admin: authCheck.admin,
+          category: 'الأمان والمصادقة',
+          action: 'رفض محاولة تعديل إعدادات القافلة بدون صلاحية الإعدادات',
+          target: '/api/settings/campaign',
+          result: 'مرفوض أمنياً',
+        });
+        res.status(403).json({ error: 'عذراً، لا تملك صلاحية تعديل إعدادات القافلة.' });
         return;
       }
 
@@ -820,7 +841,7 @@ async function startServer() {
   ]);
 
   app.get('/api/advisor/knowledge', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req);
+    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
     if (!authCheck.authorized || !authCheck.admin?.canManageAdvisor) {
       res.status(authCheck.authorized ? 403 : authCheck.status).json({ error: authCheck.error || 'غير مصرح بالوصول.' });
       return;
@@ -831,7 +852,7 @@ async function startServer() {
   });
 
   app.post('/api/advisor/knowledge', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req);
+    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
     if (!authCheck.authorized || !authCheck.admin?.canManageAdvisor) {
       res.status(authCheck.authorized ? 403 : authCheck.status).json({ error: authCheck.error || 'غير مصرح بالتعديل.' });
       return;
@@ -890,7 +911,7 @@ async function startServer() {
   });
 
   app.patch('/api/advisor/knowledge/:id', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req);
+    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
     if (!authCheck.authorized || !authCheck.admin?.canManageAdvisor) {
       res.status(authCheck.authorized ? 403 : authCheck.status).json({ error: authCheck.error || 'غير مصرح بالتعديل.' });
       return;
@@ -956,7 +977,7 @@ async function startServer() {
   });
 
   app.delete('/api/advisor/knowledge/:id', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req);
+    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
     if (!authCheck.authorized || !authCheck.admin?.canManageAdvisor) {
       res.status(authCheck.authorized ? 403 : authCheck.status).json({ error: authCheck.error || 'غير مصرح بالحذف.' });
       return;
@@ -971,7 +992,7 @@ async function startServer() {
   });
 
   app.get('/api/advisor/inquiries', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req);
+    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
     if (!authCheck.authorized || !authCheck.admin?.canManageAdvisor) {
       res.status(authCheck.authorized ? 403 : authCheck.status).json({ error: authCheck.error || 'غير مصرح بعرض سجل الاستفسارات.' });
       return;
@@ -1115,6 +1136,19 @@ async function startServer() {
 
   app.post('/api/media/delete', async (req, res) => {
     try {
+      const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
+      if (!authCheck.authorized || !authCheck.admin) {
+        await recordServerAuditEvent({
+          admin: null,
+          category: 'الأمان والمصادقة',
+          action: 'رفض محاولة حذف ملف وسائط بدون مصادقة إدارية',
+          target: String(req.body?.storagePath || '/api/media/delete'),
+          result: 'مرفوض أمنياً',
+        });
+        res.status(authCheck.status).json({ error: authCheck.error || 'غير مصرح بحذف ملفات الوسائط.' });
+        return;
+      }
+
       const { storagePath } = req.body || {};
       if (!storagePath || typeof storagePath !== 'string') {
         res.status(400).json({ error: 'مسار الملف مطلوب.' });
@@ -1129,6 +1163,13 @@ async function startServer() {
       if (fs.existsSync(fullPath)) {
         await fs.promises.unlink(fullPath);
       }
+      await recordServerAuditEvent({
+        admin: authCheck.admin,
+        category: 'المشرفين والإعدادات',
+        action: 'حذف ملف وسائط مادي من الخادم',
+        target: baseName,
+        result: 'نجاح',
+      });
       res.json({ deleted: true });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'تعذر حذف الملف القديم.' });
@@ -1146,6 +1187,12 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json({ apiKey });
   });
+
+  // 7. Unified Pilgrim Journey File API (Server-Enforced RBAC, Field Redaction, Dynamic Completeness & Cross-Department Sync)
+  registerPilgrimJourneyRoutes(app);
+
+  // 8. Governance, Server-Side RBAC Verification, Audit Logs & Sandbox Restore Verification API
+  registerGovernanceRoutes(app);
 
   const DEFAULT_OG_ORIGIN = 'https://ais-pre-j2kqpoq5tdrni7mcax3qqk-64240953261.europe-west2.run.app';
   const resolvePublicOrigin = (req: express.Request): string => {

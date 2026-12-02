@@ -104,6 +104,33 @@ export interface Pilgrim {
   formVersion?: number;
   customFields?: Record<string, any>;
   formSchemaSnapshot?: PilgrimDynamicFieldSnapshotItem[];
+  // Unified Pilgrim Journey File References (Lightweight links only — Single Source of Truth, zero data duplication)
+  fileNumber?: string; // رقم ملف رحلة الحاج الموحد (مثال: QAEM-1448-1001)
+  groupNumber?: string; // رقم المجموعة / الفوج
+  groupName?: string; // اسم المجموعة / الفوج
+  assignedSupervisorId?: string; // معرّف المشرف الإداري المسؤول عن الحاج
+  assignedSupervisorName?: string; // اسم المشرف الإداري المسؤول
+  journeyStage?: string; // المرحلة الحالية من رحلة الحاج
+  // Enriched Transport & Housing Links (Auto-synced from Operations Hub to Journey File & Pilgrim Portal)
+  flightId?: string;
+  flightAirline?: string;
+  flightSeatNumber?: string;
+  flightBaggage?: string;
+  flightDepartureDate?: string;
+  flightDepartureTime?: string;
+  flightDepartureAirport?: string;
+  flightArrivalAirport?: string;
+  busId?: string;
+  busAssemblyPoint?: string;
+  busDepartureTime?: string;
+  busDriverName?: string;
+  busDriverPhone?: string;
+  hotelMakkahName?: string;
+  hotelMakkahFloor?: string;
+  hotelMadinahName?: string;
+  hotelMadinahFloor?: string;
+  roomCheckInDate?: string;
+  roomCheckOutDate?: string;
 }
 
 export interface PaymentRecord {
@@ -564,6 +591,7 @@ export interface ActivityLog {
   adminName: string;
   username?: string;
   userRole?: string;
+  department?: string;
   category?:
     | 'تسجيل دخول / خروج'
     | 'الأمان والمصادقة'
@@ -579,6 +607,7 @@ export interface ActivityLog {
   details?: string;
   previousValue?: string;
   newValue?: string;
+  result?: 'نجاح' | 'فشل' | 'مرفوض أمنياً';
   date?: string;
   time?: string;
   timestamp: string;

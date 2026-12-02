@@ -993,17 +993,36 @@ export async function unlinkAndCleanupMediaIfUnused(
 
 async function deletePhysicalAssetFile(asset: MediaAssetMetadata): Promise<void> {
   if (asset.provider === 'server_cdn' && asset.storagePath) {
+    let bearer = '';
+    try {
+      const { auth } = await import('./firebase');
+      bearer = (await auth.currentUser?.getIdToken().catch(() => '')) || '';
+    } catch {
+      // ignore
+    }
+    if (!bearer && typeof window !== 'undefined') {
+      try {
+        const sess = window.localStorage.getItem('qaem_admin_session_token') || '';
+        if (sess.startsWith('qaem_sess_')) bearer = sess;
+      } catch {
+        // ignore
+      }
+    }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+    };
     await fetchWithTimeout('/api/media/delete', {
       method: 'POST',
       timeoutMs: 6000,
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ storagePath: asset.storagePath }),
     }).catch(() => {});
     if (asset.thumbnailStoragePath && asset.thumbnailStoragePath !== asset.storagePath) {
       await fetchWithTimeout('/api/media/delete', {
         method: 'POST',
         timeoutMs: 6000,
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ storagePath: asset.thumbnailStoragePath }),
       }).catch(() => {});
     }
@@ -1353,10 +1372,28 @@ export async function deleteRitualAudioFile(storagePath?: string): Promise<void>
   if (!storagePath) return;
   try {
     if (storagePath.startsWith('uploads/media/')) {
+      let bearer = '';
+      try {
+        const { auth } = await import('./firebase');
+        bearer = (await auth.currentUser?.getIdToken().catch(() => '')) || '';
+      } catch {
+        // ignore
+      }
+      if (!bearer && typeof window !== 'undefined') {
+        try {
+          const sess = window.localStorage.getItem('qaem_admin_session_token') || '';
+          if (sess.startsWith('qaem_sess_')) bearer = sess;
+        } catch {
+          // ignore
+        }
+      }
       await fetchWithTimeout('/api/media/delete', {
         method: 'POST',
         timeoutMs: 6000,
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+        },
         body: JSON.stringify({ storagePath }),
       });
     } else if (storagePath.startsWith('alqaem_audio/')) {

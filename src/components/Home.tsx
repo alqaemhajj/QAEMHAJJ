@@ -639,10 +639,11 @@ export const Home: React.FC<HomeProps> = ({
 
 
 
-      {/* Why Choose Al-Qaem Campaign */}
-      <section className="bg-[#E2E8F0]/60 dark:bg-slate-900/60 py-16 border-y border-[#CBD5E1] dark:border-slate-800">
+      {/* About / Why Choose Al-Qaem Campaign */}
+      <section id="about-section" className="scroll-mt-20 bg-[#E2E8F0]/60 dark:bg-slate-900/60 py-16 border-y border-[#CBD5E1] dark:border-slate-800">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="text-center max-w-2xl mx-auto mb-12">
+            <span className="inline-block text-xs font-bold tracking-wide text-[#B45309] dark:text-amber-400 mb-2">من نحن</span>
             <h2 className="text-3xl font-black text-[#0F172A] dark:text-white">لماذا تختار قافلة القائم؟</h2>
             <p className="text-sm text-[#475569] dark:text-slate-400 mt-2 font-medium">نتميز بتقديم رعاية شاملة وخدمات استثنائية لراحة ضيوف الرحمن</p>
           </div>

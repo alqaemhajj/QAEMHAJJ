@@ -152,49 +152,8 @@ export const OfficialReportPrintModal: React.FC<OfficialReportPrintModalProps> =
     try {
       window.print();
     } catch {
-      triggerPopupPrint();
+      void handleDirectPdfDownload();
     }
-  };
-
-  const triggerPopupPrint = () => {
-    const printWindow = window.open('', '_blank');
-    if (!printWindow) {
-      handleDirectPdfDownload();
-      return;
-    }
-    const contentElement = document.getElementById('qaemOfficialPrintDocument');
-    const contentHtml = contentElement ? contentElement.innerHTML : '';
-    printWindow.document.write(`
-      <!DOCTYPE html>
-      <html lang="ar" dir="rtl">
-      <head>
-        <meta charset="utf-8" />
-        <title>${title} - قافلة القائم</title>
-        <style>
-          body { font-family: 'Cairo', system-ui, -apple-system, 'Segoe UI', Tahoma, Arial, sans-serif; background: #fff; color: #0f172a; margin: 0; padding: 15mm; direction: rtl; text-align: right; }
-          table { width: 100%; border-collapse: collapse; margin-top: 10px; }
-          th, td { border: 1px solid #cbd5e1; padding: ${useLargeReadableFont ? '10px' : '7px'}; font-size: ${useLargeReadableFont ? '11.5pt' : '9.5pt'}; }
-          th { background: #f1f5f9; font-weight: bold; text-align: center; }
-          .qaem-avoid-break { break-inside: avoid; page-break-inside: avoid; }
-          @page { size: A4 ${pageOrientation}; margin: 10mm; }
-        </style>
-      </head>
-      <body>
-        <div style="max-width: ${pageOrientation === 'landscape' ? '1120px' : '794px'}; margin: 0 auto;">
-          ${contentHtml}
-        </div>
-        <script>
-          window.onload = function() {
-            setTimeout(function() {
-              window.focus();
-              window.print();
-            }, 500);
-          };
-        </script>
-      </body>
-      </html>
-    `);
-    printWindow.document.close();
   };
 
   const handleDirectPdfDownload = async () => {
@@ -266,19 +225,42 @@ export const OfficialReportPrintModal: React.FC<OfficialReportPrintModalProps> =
 
       const pdfWidth = pdf.internal.pageSize.getWidth();
       const pdfHeight = pdf.internal.pageSize.getHeight();
+      const footerReserveMm = 11;
+      const usablePageHeight = pdfHeight - footerReserveMm;
       const imgHeight = (canvas.height * pdfWidth) / canvas.width;
 
       let heightLeft = imgHeight;
       let position = 0;
 
       pdf.addImage(imgData, 'PNG', 0, position, pdfWidth, imgHeight);
-      heightLeft -= pdfHeight;
+      heightLeft -= usablePageHeight;
 
       while (heightLeft > 0) {
         position = heightLeft - imgHeight;
         pdf.addPage();
         pdf.addImage(imgData, 'PNG', 0, position, pdfWidth, imgHeight);
-        heightLeft -= pdfHeight;
+        heightLeft -= usablePageHeight;
+      }
+
+      // Stamp official Al-Qaem Navy/Gold footer and explicit page numbering (Page X / Y) on EVERY page
+      const totalPages = pdf.getNumberOfPages();
+      const issueIso = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+        pdf.setPage(pageNum);
+        pdf.setFillColor(255, 255, 255);
+        pdf.rect(0, pdfHeight - footerReserveMm, pdfWidth, footerReserveMm, 'F');
+        pdf.setDrawColor(217, 119, 6); // Al-Qaem Gold accent line
+        pdf.setLineWidth(0.45);
+        pdf.line(10, pdfHeight - footerReserveMm + 1.2, pdfWidth - 10, pdfHeight - footerReserveMm + 1.2);
+        pdf.setFontSize(8.5);
+        pdf.setTextColor(11, 31, 58); // Al-Qaem Navy
+        pdf.text(`Al-Qaem Hajj & Umrah Official Report | ${seasonLabel}`, 10, pdfHeight - 4.2);
+        pdf.text(`Records: ${effectiveData.length} | ${issueIso}`, pdfWidth / 2, pdfHeight - 4.2, {
+          align: 'center',
+        });
+        pdf.text(`Page ${pageNum} / ${totalPages}`, pdfWidth - 10, pdfHeight - 4.2, {
+          align: 'right',
+        });
       }
 
       const cleanName = (excelFilename || title)

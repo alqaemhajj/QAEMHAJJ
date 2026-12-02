@@ -496,17 +496,21 @@ export async function setDocument(
     // Keep server-side warm settings cache in sync cleanly
     if (docKey === 'settings/campaign' && typeof window !== 'undefined') {
       docReadCache.set(docKey, { data: { ...mediaSanitized, id }, expiresAt: Date.now() + READ_CACHE_TTL_MS });
-      auth.currentUser?.getIdToken().then((token) => {
-        fetchWithTimeout('/api/settings/campaign', {
-          method: 'PUT',
-          timeoutMs: 5000,
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({ data: mediaSanitized, syncCacheOnly: true }),
-        }).catch(() => {});
-      }).catch(() => {});
+      Promise.resolve(auth.currentUser?.getIdToken().catch(() => ''))
+        .then((fbToken) => {
+          const sessToken = fbToken || safeStorage.getItem('qaem_admin_session_token') || '';
+          if (!sessToken) return;
+          return fetchWithTimeout('/api/settings/campaign', {
+            method: 'PUT',
+            timeoutMs: 5000,
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${sessToken}`,
+            },
+            body: JSON.stringify({ data: mediaSanitized, syncCacheOnly: true }),
+          });
+        })
+        .catch(() => {});
     }
 
     notifySyncState({
@@ -964,6 +968,7 @@ const FULL_BACKUP_COLLECTIONS = [
   'pilgrim_manasik_progress',
   'siteStats',
   'registration_forms',
+  'pilgrim_journey_records',
 ] as const;
 
 export interface SystemBackupDownloadResult {
@@ -1099,6 +1104,7 @@ export async function recordActivityLog(params: {
   adminName: string;
   username?: string;
   userRole?: string;
+  department?: string;
   category?:
     | 'تسجيل دخول / خروج'
     | 'الأمان والمصادقة'
@@ -1114,6 +1120,7 @@ export async function recordActivityLog(params: {
   details?: string;
   previousValue?: string;
   newValue?: string;
+  result?: 'نجاح' | 'فشل' | 'مرفوض أمنياً';
 }) {
   const now = new Date();
   const dateStr = now.toLocaleDateString('en-CA'); // YYYY-MM-DD in local timezone
@@ -1131,6 +1138,7 @@ export async function recordActivityLog(params: {
     adminName: params.adminName || 'مستخدم النظام',
     username: params.username || auth.currentUser?.email || 'system',
     userRole: params.userRole || 'مستخدم',
+    department: params.department || params.userRole || 'الإدارة العامة',
     category: params.category || 'إدارة الحجاج',
     severity: params.severity || 'info',
     action: params.action,
@@ -1138,6 +1146,7 @@ export async function recordActivityLog(params: {
     details: params.details || '',
     previousValue: params.previousValue || '',
     newValue: params.newValue || '',
+    result: params.result || 'نجاح',
     date: dateStr,
     time: timeStr,
     timestamp: now.toISOString(),

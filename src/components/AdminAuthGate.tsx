@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { AdminUser, CampaignSettings } from '../types';
 import { getDocuments, recordActivityLog, setDocument, updateDocument } from '../lib/db';
+import { safeStorage } from '../utils/safeStorage';
 import {
   hashPasswordSecure,
   normalizePinInput,
@@ -511,7 +512,20 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
         return;
       }
 
-      // Password verified -> migrate role metadata cleanly
+      // Password verified -> migrate role metadata cleanly & obtain signed server session token
+      fetch('/api/admin/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: cleanEmail, password: rawPassword }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.token) {
+            safeStorage.setItem('qaem_admin_session_token', String(data.token));
+          }
+        })
+        .catch(() => {});
+
       const normalizedUser = migrateAdminUserRecord(matched, campaignSettings.rolePermissionTemplates);
       setRemainingAttemptsWarn(null);
       setPendingLoginMethod('password_2fa');

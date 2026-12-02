@@ -1,118 +1,262 @@
-import React from 'react';
-import { Phone, Mail, MapPin, Heart, ShieldCheck } from 'lucide-react';
+import React, { useState } from 'react';
+import { Phone, Mail, MapPin, Share2, ShieldCheck } from 'lucide-react';
 import { CampaignSettings } from '../types';
-import { useOnlinePresence } from '../utils/presence';
+import { getActiveSocialLinks, SocialPlatformIcon } from './common/SocialMediaConfig';
+import { SharePortalModal } from './common/SharePortalModal';
 
 interface FooterProps {
   setCurrentView: (v: string) => void;
+  onSelectAbout?: () => void;
   campaignSettings: CampaignSettings;
 }
 
-export const Footer: React.FC<FooterProps> = ({ setCurrentView, campaignSettings }) => {
-  const { onlineVisitorsCount, totalVisitorsCount } = useOnlinePresence(false, null);
+export const Footer: React.FC<FooterProps> = ({
+  setCurrentView,
+  onSelectAbout,
+  campaignSettings,
+}) => {
+  const [showShareModal, setShowShareModal] = useState(false);
+  const activeSocialLinks = getActiveSocialLinks(campaignSettings.socialAccounts);
+  const brandName = campaignSettings.siteTexts?.brandName || 'قافلة القائم';
+  const brandSubtitle = campaignSettings.siteTexts?.brandSubtitle || 'للحج والعمرة والزيارة';
+
+  const handleAboutClick = () => {
+    if (onSelectAbout) {
+      onSelectAbout();
+    } else {
+      setCurrentView('home');
+      window.setTimeout(() => {
+        document.getElementById('about-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 100);
+    }
+  };
+
   return (
-    <footer className="bg-white dark:bg-slate-950 text-[#475569] dark:text-slate-300 border-t border-[#CBD5E1] dark:border-amber-500/20 shadow-[0_-4px_16px_rgba(15,23,42,0.05)] dark:shadow-none pt-16 pb-12 text-right transition-colors duration-200">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-10 mb-12">
-          {/* About Campaign */}
-          <div className="space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-12 h-12 bg-white rounded-xl p-1 shadow-sm flex items-center justify-center border border-amber-500/50">
-                <img 
-                  src="/assets/aistudio/Screenshot_20261107_174409_com_instagram_android_InstagramMainActivity_441b738d.png" 
-                  alt="شعار القافلة" 
-                  className="w-full h-full object-contain"
-                />
+    <>
+      <footer className="bg-white dark:bg-[#080D1A] text-slate-600 dark:text-slate-300 border-t border-slate-200 dark:border-slate-800/90 pt-14 pb-8 text-right transition-colors duration-200">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-8 lg:gap-10 pb-10 border-b border-slate-200/80 dark:border-slate-800/80">
+            {/* Column 1: About Campaign & Social Media Icons */}
+            <div className="lg:col-span-4 space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 bg-white rounded-xl p-1.5 shadow-2xs flex items-center justify-center border border-slate-200 dark:border-amber-500/40 shrink-0">
+                  <img
+                    src="/assets/aistudio/Screenshot_20261107_174409_com_instagram_android_InstagramMainActivity_441b738d.png"
+                    alt={`شعار ${brandName}`}
+                    className="w-full h-full object-contain"
+                  />
+                </div>
+                <div>
+                  <h3 className="text-slate-900 dark:text-white font-black text-base leading-snug">
+                    {brandName}
+                  </h3>
+                  <p className="text-xs text-[#B45309] dark:text-amber-400 font-bold">
+                    {brandSubtitle}
+                  </p>
+                </div>
               </div>
-              <div>
-                <h3 className="text-[#0F172A] dark:text-white font-black text-lg">قافلة القائم</h3>
-                <p className="text-xs text-[#B45309] dark:text-amber-400 font-bold">للحج والعمرة والزيارة</p>
+
+              <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                نرافق ضيوف الرحمن في رحلة الإيمان والخشوع بخدمات متكاملة وكادر إداري وديني متمرس، لتأدية مناسك الحج والعمرة بيسر وطمأنينة منذ التسجيل وحتى العودة.
+              </p>
+
+              <div className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 font-semibold">
+                <ShieldCheck className="w-4 h-4 text-[#D97706] dark:text-amber-400 shrink-0" />
+                <span>خدمة مرخصة ومنظمة لموسم حج 1448هـ</span>
+              </div>
+
+              {/* Social Media Icons */}
+              <div className="pt-1 flex flex-wrap items-center gap-2" aria-label="وسائل التواصل الاجتماعي">
+                {activeSocialLinks.map((item) => (
+                  <a
+                    key={item.key}
+                    href={item.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={item.tooltip}
+                    aria-label={item.tooltip}
+                    className="w-9 h-9 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-amber-400 hover:bg-[#D97706] dark:hover:bg-amber-500 hover:text-white dark:hover:text-slate-950 hover:border-transparent flex items-center justify-center transition-all duration-200"
+                  >
+                    <SocialPlatformIcon platform={item.key} className="w-4 h-4" />
+                  </a>
+                ))}
+
+                <button
+                  type="button"
+                  onClick={() => setShowShareModal(true)}
+                  title="مشاركة رابط البوابة"
+                  aria-label="مشاركة رابط البوابة"
+                  className="h-9 px-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-amber-500 hover:text-[#B45309] dark:hover:text-amber-400 flex items-center gap-1.5 text-xs font-bold transition-colors cursor-pointer"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>مشاركة البوابة</span>
+                </button>
               </div>
             </div>
-            <p className="text-sm text-[#475569] dark:text-slate-400 leading-relaxed">
-              نرافقكم في رحلة الإيمان والخشوع بخدمات متميزة وكادر إداري وديني متمرس لتأدية مناسك الحج والعمرة بيسر وطمأنينة.
+
+            {/* Column 2: Quick Links */}
+            <div className="lg:col-span-3 space-y-4">
+              <h4 className="text-slate-900 dark:text-white font-black text-sm tracking-wide">
+                روابط سريعة
+              </h4>
+              <ul className="space-y-2.5 text-sm font-medium">
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentView('home')}
+                    className="text-slate-600 dark:text-slate-300 hover:text-[#B45309] dark:hover:text-amber-400 transition-colors cursor-pointer"
+                  >
+                    الرئيسية
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentView('packages')}
+                    className="text-slate-600 dark:text-slate-300 hover:text-[#B45309] dark:hover:text-amber-400 transition-colors cursor-pointer"
+                  >
+                    الباقات والرحلات
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentView('guide')}
+                    className="text-slate-600 dark:text-slate-300 hover:text-[#B45309] dark:hover:text-amber-400 transition-colors cursor-pointer"
+                  >
+                    مناسك الحج
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={handleAboutClick}
+                    className="text-slate-600 dark:text-slate-300 hover:text-[#B45309] dark:hover:text-amber-400 transition-colors cursor-pointer"
+                  >
+                    من نحن
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentView('contact')}
+                    className="text-slate-600 dark:text-slate-300 hover:text-[#B45309] dark:hover:text-amber-400 transition-colors cursor-pointer"
+                  >
+                    تواصل معنا
+                  </button>
+                </li>
+              </ul>
+            </div>
+
+            {/* Column 3: Pilgrim Electronic Services */}
+            <div className="lg:col-span-2 space-y-4">
+              <h4 className="text-slate-900 dark:text-white font-black text-sm tracking-wide">
+                بوابة الحاج
+              </h4>
+              <ul className="space-y-2.5 text-sm font-medium">
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentView('register')}
+                    className="text-slate-600 dark:text-slate-300 hover:text-[#B45309] dark:hover:text-amber-400 transition-colors cursor-pointer"
+                  >
+                    التسجيل الموسمي
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentView('portal')}
+                    className="text-slate-600 dark:text-slate-300 hover:text-[#B45309] dark:hover:text-amber-400 transition-colors cursor-pointer"
+                  >
+                    الاستعلام عن الطلب
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentView('ai-advisor')}
+                    className="text-slate-600 dark:text-slate-300 hover:text-[#B45309] dark:hover:text-amber-400 transition-colors cursor-pointer"
+                  >
+                    مرشد القائم الذكي
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentView('admin')}
+                    className="text-slate-600 dark:text-slate-300 hover:text-[#B45309] dark:hover:text-amber-400 transition-colors cursor-pointer"
+                  >
+                    دخول الإدارة
+                  </button>
+                </li>
+              </ul>
+            </div>
+
+            {/* Column 4: Contact Information */}
+            <div className="lg:col-span-3 space-y-4">
+              <h4 className="text-slate-900 dark:text-white font-black text-sm tracking-wide">
+                معلومات الاتصال
+              </h4>
+              <ul className="space-y-3 text-sm">
+                <li className="flex items-start gap-2.5">
+                  <Phone className="w-4 h-4 text-[#D97706] dark:text-amber-400 shrink-0 mt-1" />
+                  <div>
+                    <span className="text-xs text-slate-500 dark:text-slate-400 block">الهاتف</span>
+                    <a
+                      href={`tel:${campaignSettings.phone}`}
+                      className="text-slate-900 dark:text-slate-100 hover:text-[#B45309] dark:hover:text-amber-400 transition-colors font-bold tabular-nums inline-block"
+                      dir="ltr"
+                    >
+                      {campaignSettings.phone}
+                    </a>
+                  </div>
+                </li>
+
+                <li className="flex items-start gap-2.5">
+                  <Mail className="w-4 h-4 text-[#D97706] dark:text-amber-400 shrink-0 mt-1" />
+                  <div className="min-w-0">
+                    <span className="text-xs text-slate-500 dark:text-slate-400 block">البريد الإلكتروني</span>
+                    <a
+                      href={`mailto:${campaignSettings.email}`}
+                      className="text-slate-900 dark:text-slate-100 hover:text-[#B45309] dark:hover:text-amber-400 transition-colors font-semibold break-all inline-block"
+                      dir="ltr"
+                    >
+                      {campaignSettings.email}
+                    </a>
+                  </div>
+                </li>
+
+                <li className="flex items-start gap-2.5">
+                  <MapPin className="w-4 h-4 text-[#D97706] dark:text-amber-400 shrink-0 mt-1" />
+                  <div>
+                    <span className="text-xs text-slate-500 dark:text-slate-400 block">العنوان</span>
+                    <span className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                      {campaignSettings.address}
+                    </span>
+                  </div>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          {/* Bottom Copyright Row */}
+          <div className="pt-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
+            <p className="font-medium text-center sm:text-right">
+              © {new Date().getFullYear()} {brandName} للحج والعمرة. جميع الحقوق محفوظة.
             </p>
-            <div className="flex items-center gap-2 text-xs text-[#92400E] dark:text-amber-400 bg-[#FEF3C7]/60 dark:bg-amber-500/10 p-2.5 rounded-xl border border-[#F59E0B]/40 dark:border-amber-500/20 font-bold">
-              <ShieldCheck className="w-4 h-4 shrink-0 text-[#D97706] dark:text-amber-400" />
-              <span>مرخصة رسمياً لخدمة حجاج بيت الله الحرام 1448هـ</span>
-            </div>
-          </div>
-
-          {/* Quick Links */}
-          <div>
-            <h4 className="text-[#0F172A] dark:text-white font-black text-base mb-4 border-b border-[#CBD5E1] dark:border-slate-800 pb-2">روابط سريعة</h4>
-            <ul className="space-y-2.5 text-sm text-[#475569] dark:text-slate-300 font-medium">
-              <li>
-                <button onClick={() => setCurrentView('home')} className="hover:text-[#B45309] dark:hover:text-amber-400 transition cursor-pointer">الرئيسية</button>
-              </li>
-              <li>
-                <button onClick={() => setCurrentView('packages')} className="hover:text-[#B45309] dark:hover:text-amber-400 transition cursor-pointer">الباقات والأسعار</button>
-              </li>
-              <li>
-                <button onClick={() => setCurrentView('packages')} className="hover:text-[#B45309] dark:hover:text-amber-400 transition cursor-pointer">باقات الحج والتسجيل</button>
-              </li>
-              <li>
-                <button onClick={() => setCurrentView('portal')} className="hover:text-[#B45309] dark:hover:text-amber-400 transition cursor-pointer">بوابة الاستعلام للحاج</button>
-              </li>
-              <li>
-                <button onClick={() => setCurrentView('guide')} className="hover:text-[#B45309] dark:hover:text-amber-400 transition cursor-pointer">دليل المناسك والإرشادات</button>
-              </li>
-            </ul>
-          </div>
-
-          {/* Services & Guidance */}
-          <div>
-            <h4 className="text-[#0F172A] dark:text-white font-black text-base mb-4 border-b border-[#CBD5E1] dark:border-slate-800 pb-2">خدمات الحجاج</h4>
-            <ul className="space-y-2.5 text-sm text-[#475569] dark:text-slate-400 font-medium">
-              <li>قوافل الحج والعمرة الفاخرة</li>
-              <li>مخيمات منى وعرفات المكيفة</li>
-              <li>الإرشاد الفقهي والديني المتخصص</li>
-              <li>الرعاية الطبية والمتابعة المستمرة</li>
-              <li>النقل الترددي المريح والآمن</li>
-            </ul>
-          </div>
-
-          {/* Contact Info */}
-          <div>
-            <h4 className="text-[#0F172A] dark:text-white font-black text-base mb-4 border-b border-[#CBD5E1] dark:border-slate-800 pb-2">تواصل معنا</h4>
-            <ul className="space-y-3 text-sm text-[#475569] dark:text-slate-300">
-              <li className="flex items-start gap-3">
-                <MapPin className="w-5 h-5 text-[#D97706] dark:text-amber-400 shrink-0 mt-0.5" />
-                <span>{campaignSettings.address}</span>
-              </li>
-              <li className="flex items-center gap-3">
-                <Phone className="w-5 h-5 text-[#D97706] dark:text-amber-400 shrink-0" />
-                <a href={`tel:${campaignSettings.phone}`} className="text-[#0F172A] dark:text-slate-200 hover:text-[#B45309] dark:hover:text-amber-400 transition font-bold tabular-nums" dir="ltr">{campaignSettings.phone}</a>
-              </li>
-              <li className="flex items-center gap-3">
-                <Mail className="w-5 h-5 text-[#D97706] dark:text-amber-400 shrink-0" />
-                <a href={`mailto:${campaignSettings.email}`} className="text-[#0F172A] dark:text-slate-200 hover:text-[#B45309] dark:hover:text-amber-400 transition font-semibold" dir="ltr">{campaignSettings.email}</a>
-              </li>
-            </ul>
+            <p className="font-medium text-center sm:text-left">
+              خدمة ضيوف الرحمن شرف وأمانة
+            </p>
           </div>
         </div>
+      </footer>
 
-        {/* Bottom Bar */}
-        <div className="border-t border-[#CBD5E1] dark:border-slate-900 pt-8 flex flex-col md:flex-row items-center justify-between text-xs text-[#475569] dark:text-slate-400 gap-4">
-          <div className="flex flex-wrap items-center justify-center md:justify-start gap-4">
-            <p className="font-medium">© {new Date().getFullYear()} قافلة القائم للحج والعمرة. جميع الحقوق محفوظة.</p>
-            <div className="flex items-center gap-3 bg-[#F8FAFC] dark:bg-slate-900/90 px-3.5 py-1.5 rounded-xl border border-[#CBD5E1] dark:border-slate-800 font-mono text-[11px] shadow-2xs">
-              <div className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-bold" title="الزوار المتواجدون بالموقع الآن">
-                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse inline-block" />
-                <span>المتواجدون الآن: {onlineVisitorsCount} زائر</span>
-              </div>
-              <span className="text-[#CBD5E1] dark:text-slate-700">|</span>
-              <div className="text-[#B45309] dark:text-amber-400 font-bold" title="إجمالي الزيارات للموقع منذ الإطلاق">
-                <span>إجمالي الزوار: {totalVisitorsCount.toLocaleString('en-US')}</span>
-              </div>
-            </div>
-          </div>
-          <div className="flex items-center gap-1 font-medium">
-            <span>صُمم لخدمة ضيوف الرحمن بإتقان</span>
-            <Heart className="w-3.5 h-3.5 text-[#D97706] dark:text-amber-500 fill-[#D97706] dark:fill-amber-500" />
-          </div>
-        </div>
-      </div>
-    </footer>
+      <SharePortalModal
+        isOpen={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        campaignSettings={campaignSettings}
+      />
+    </>
   );
 };

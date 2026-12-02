@@ -173,11 +173,23 @@ export const AdvisorAdminManager: React.FC<AdvisorAdminManagerProps> = ({
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
+    let bearerToken = '';
     try {
       const token = await auth.currentUser?.getIdToken();
-      if (token) headers['Authorization'] = `Bearer ${token}`;
+      if (token) bearerToken = token;
     } catch {
       // ignore token error
+    }
+    if (!bearerToken && typeof window !== 'undefined') {
+      try {
+        const storedSess = window.localStorage.getItem('qaem_admin_session_token') || '';
+        if (storedSess.startsWith('qaem_sess_')) bearerToken = storedSess;
+      } catch {
+        // ignore storage error
+      }
+    }
+    if (bearerToken) {
+      headers['Authorization'] = `Bearer ${bearerToken}`;
     }
     if (currentAdminUser?.username) {
       headers['X-Admin-Username'] = encodeURIComponent(currentAdminUser.username);

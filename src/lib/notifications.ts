@@ -13,6 +13,7 @@ import {
   NotificationTargetType,
 } from '../types';
 import { setDocument, updateDocument, recordActivityLog } from './db';
+import { sanitizePublicBroadcastText } from '../utils/pilgrimPortalEngine';
 
 /**
  * Filter active pilgrims matching a specific notification target criteria.
@@ -114,8 +115,18 @@ export async function createAndDispatchNotification(
       ? 'sent'
       : 'scheduled';
 
+    const isGeneralBroadcast = notification.targetType !== 'individual';
+    const safeTitle = isGeneralBroadcast
+      ? sanitizePublicBroadcastText(notification.title)
+      : notification.title;
+    const safeBody = isGeneralBroadcast
+      ? sanitizePublicBroadcastText(notification.body)
+      : notification.body;
+
     const fullNotification: NotificationItem = {
       ...notification,
+      title: safeTitle,
+      body: safeBody,
       status: initialStatus,
       sentAt: isInstant ? new Date().toISOString() : undefined,
       stats: {

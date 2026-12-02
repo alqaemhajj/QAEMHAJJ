@@ -473,10 +473,13 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
       idx + 1,
       l.adminName || '—',
       l.username || l.adminId || '—',
-      l.userRole || 'مشرف',
+      l.department || l.userRole || 'مشرف',
       l.category || 'عام',
       l.action || '—',
       l.target || '—',
+      l.previousValue || '—',
+      l.newValue || '—',
+      l.result || (l.severity === 'critical' ? 'مرفوض أمنياً' : l.severity === 'warning' ? 'فشل' : 'نجاح'),
       l.details || '—',
       d,
       t,
@@ -487,10 +490,13 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
     'التسلسل',
     'اسم المستخدم / المشرف',
     'المعرف / البريد',
-    'الدور الوظيفي',
+    'القسم / الدور',
     'تصنيف العملية',
     'النشاط الذي قام به',
-    'الهدف / السجل المتأثر',
+    'السجل المتأثر',
+    'القيمة السابقة',
+    'القيمة الجديدة',
+    'النتيجة',
     'تفاصيل إضافية',
     'تاريخ العملية',
     'وقت التنفيذ',
@@ -1015,6 +1021,17 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
                         >
                           {log.category || 'نشاط إداري'}
                         </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                            log.result === 'مرفوض أمنياً' || log.severity === 'critical'
+                              ? 'bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300'
+                              : log.result === 'فشل' || log.severity === 'warning'
+                              ? 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                              : 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                          }`}
+                        >
+                          {log.result || (log.severity === 'critical' ? 'مرفوض أمنياً' : log.severity === 'warning' ? 'فشل' : 'نجاح')}
+                        </span>
                         <div className="text-[11px] font-mono font-bold text-amber-700 dark:text-amber-400 mt-1" dir="ltr">
                           {dateDisplay}
                         </div>
@@ -1078,12 +1095,13 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
                 <thead className="bg-slate-50 dark:bg-slate-950 text-xs text-slate-700 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
                   <tr>
                     <th className="px-3.5 py-3.5 whitespace-nowrap font-black">المستخدم / المشرف</th>
-                    <th className="px-3 py-3.5 whitespace-nowrap font-black">الدور</th>
+                    <th className="px-3 py-3.5 whitespace-nowrap font-black">القسم / الدور</th>
                     <th className="px-3 py-3.5 whitespace-nowrap font-black">التصنيف</th>
-                    <th className="px-3.5 py-3.5 min-w-[200px] font-black">النشاط الذي قام به</th>
-                    <th className="px-3.5 py-3.5 min-w-[175px] font-black">الهدف / التفاصيل</th>
-                    <th className="px-3 py-3.5 whitespace-nowrap font-black min-w-[105px]">التاريخ</th>
-                    <th className="pr-3 pl-5 py-3.5 whitespace-nowrap font-black min-w-[125px]">وقت التنفيذ</th>
+                    <th className="px-3.5 py-3.5 min-w-[190px] font-black">النشاط الذي قام به</th>
+                    <th className="px-3.5 py-3.5 min-w-[175px] font-black">السجل المتأثر والتغييرات</th>
+                    <th className="px-3 py-3.5 whitespace-nowrap font-black">النتيجة</th>
+                    <th className="px-3 py-3.5 whitespace-nowrap font-black min-w-[100px]">التاريخ</th>
+                    <th className="pr-3 pl-5 py-3.5 whitespace-nowrap font-black min-w-[120px]">وقت التنفيذ</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -1100,14 +1118,21 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
                             hour12: true,
                           })
                         : '—');
+                    const outcomeLabel =
+                      log.result ||
+                      (log.severity === 'critical'
+                        ? 'مرفوض أمنياً'
+                        : log.severity === 'warning'
+                        ? 'فشل'
+                        : 'نجاح');
 
                     return (
                       <tr
                         key={log.id}
                         className={`transition align-top ${
-                          log.severity === 'critical'
+                          log.severity === 'critical' || outcomeLabel === 'مرفوض أمنياً'
                             ? 'bg-rose-50/70 dark:bg-rose-950/20 hover:bg-rose-100/60 dark:hover:bg-rose-950/35'
-                            : log.severity === 'warning'
+                            : log.severity === 'warning' || outcomeLabel === 'فشل'
                             ? 'bg-amber-50/50 dark:bg-amber-950/15 hover:bg-amber-100/50 dark:hover:bg-amber-950/25'
                             : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/50'
                         }`}
@@ -1122,7 +1147,7 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
                         </td>
                         <td className="px-3 py-3.5 whitespace-nowrap">
                           <span className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 px-2.5 py-1 rounded-lg text-[11px] font-bold">
-                            {log.userRole || 'مشرف'}
+                            {log.department || log.userRole || 'مشرف'}
                           </span>
                         </td>
                         <td className="px-3 py-3.5 whitespace-nowrap">
@@ -1134,7 +1159,7 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
                             {log.category || 'إداري'}
                           </span>
                         </td>
-                        <td className="px-3.5 py-3.5 min-w-[200px] max-w-[280px]">
+                        <td className="px-3.5 py-3.5 min-w-[190px] max-w-[260px]">
                           <p className="font-bold text-slate-900 dark:text-white text-xs sm:text-[13px] whitespace-pre-wrap break-words leading-relaxed">
                             {log.action}
                           </p>
@@ -1164,6 +1189,19 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
                               {log.details}
                             </p>
                           )}
+                        </td>
+                        <td className="px-3 py-3.5 whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-black border ${
+                              outcomeLabel === 'مرفوض أمنياً'
+                                ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30'
+                                : outcomeLabel === 'فشل'
+                                ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30'
+                                : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30'
+                            }`}
+                          >
+                            {outcomeLabel}
+                          </span>
                         </td>
                         <td
                           className="px-3 py-3.5 whitespace-nowrap font-mono text-xs font-bold text-slate-700 dark:text-slate-200"

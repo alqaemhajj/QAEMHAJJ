@@ -114,7 +114,7 @@ export const PilgrimNotificationCenter: React.FC<PilgrimNotificationCenterProps>
         <div className="relative">
           <Bell className="w-4 h-4 text-amber-600 dark:text-amber-400" />
           {unreadCount > 0 && (
-            <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 rounded-full bg-rose-500 text-white font-mono text-[9px] font-black flex items-center justify-center px-1 animate-pulse border border-white dark:border-slate-950">
+            <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 rounded-full bg-rose-600 text-white font-mono tabular-nums text-[9px] font-black flex items-center justify-center px-1 border border-white dark:border-slate-950">
               {unreadCount}
             </span>
           )}
@@ -235,7 +235,6 @@ export const PilgrimNotificationCenter: React.FC<PilgrimNotificationCenterProps>
                   <div className="flex items-center justify-between pt-1 text-[10px]">
                     {!notif.isRead ? (
                       <span className="text-amber-700 dark:text-amber-400 font-bold flex items-center gap-1">
-                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500 dark:bg-amber-400 animate-ping" />
                         <span>انقر لتأكيد القراءة</span>
                       </span>
                     ) : (

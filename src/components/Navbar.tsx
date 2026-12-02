@@ -13,7 +13,6 @@ import {
   Package,
   Share2,
   ChevronDown,
-  CornerDownLeft,
   Bus,
   Plane,
   Hotel,
@@ -31,6 +30,8 @@ import {
   Bell,
   Sun,
   Moon,
+  LogIn,
+  Info,
 } from 'lucide-react';
 import { CampaignSettings, HajjPackage, AdminUser } from '../types';
 import { PWAInstallButton } from './pwa/PWAInstallButton';
@@ -63,6 +64,7 @@ interface MainMenuItem {
 interface NavbarProps {
   currentView: string;
   setCurrentView: (view: string) => void;
+  onSelectAbout?: () => void;
   adminLoggedIn: boolean;
   currentAdminUser?: AdminUser | null;
   campaignSettings: CampaignSettings;
@@ -81,6 +83,7 @@ interface NavbarProps {
 export const Navbar: React.FC<NavbarProps> = ({
   currentView,
   setCurrentView,
+  onSelectAbout,
   adminLoggedIn,
   currentAdminUser,
   campaignSettings,
@@ -95,40 +98,33 @@ export const Navbar: React.FC<NavbarProps> = ({
   theme = 'dark',
   onToggleTheme,
 }) => {
+  const [isScrolled, setIsScrolled] = useState(false);
+  const [isAboutActive, setIsAboutActive] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [expandedMobileMenuId, setExpandedMobileMenuId] = useState<string | null>(null);
-  const [openDesktopDropdownId, setOpenDesktopDropdownId] = useState<string | null>(null);
+  const [showAuthMenu, setShowAuthMenu] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
   const [showLogoutConfirmModal, setShowLogoutConfirmModal] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
-  const [showPresencePopover, setShowPresencePopover] = useState(false);
+
   const { activeAdmins } = useOnlinePresence(adminLoggedIn, currentAdminUser);
-  const desktopNavRef = useRef<HTMLElement | null>(null);
-  const desktopPresenceRef = useRef<HTMLDivElement | null>(null);
-  const mobilePresenceRef = useRef<HTMLDivElement | null>(null);
-  const closeDropdownTimerRef = useRef<number | null>(null);
+  const authMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const handleConfirmLogout = async () => {
-    if (isLoggingOut) return;
-    setIsLoggingOut(true);
-    try {
-      await onLogout?.();
-    } finally {
-      setIsLoggingOut(false);
-      setShowLogoutConfirmModal(false);
-      setMobileMenuOpen(false);
-      setOpenDesktopDropdownId(null);
-      setShowPresencePopover(false);
+  useEffect(() => {
+    const onScroll = () => {
+      setIsScrolled(window.scrollY > 14);
+    };
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useEffect(() => {
+    if (currentView !== 'home') {
+      setIsAboutActive(false);
     }
-  };
+  }, [currentView]);
 
-  const handleShareSite = () => {
-    setMobileMenuOpen(false);
-    setOpenDesktopDropdownId(null);
-    setShowShareModal(true);
-  };
-
-  // Lock background page scroll when mobile navigation drawer is open
   useEffect(() => {
     if (mobileMenuOpen) {
       const prevOverflow = document.body.style.overflow;
@@ -141,7 +137,6 @@ export const Navbar: React.FC<NavbarProps> = ({
     }
   }, [mobileMenuOpen]);
 
-  // Automatically sync expanded mobile accordion with the active view when opening the drawer
   useEffect(() => {
     if (mobileMenuOpen) {
       if (['packages', 'portal', 'guide', 'admin'].includes(currentView)) {
@@ -152,7 +147,6 @@ export const Navbar: React.FC<NavbarProps> = ({
     }
   }, [mobileMenuOpen, currentView]);
 
-  // Close mobile menu, desktop dropdowns, and presence popover on Escape key or outside click
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -161,19 +155,13 @@ export const Navbar: React.FC<NavbarProps> = ({
           return;
         }
         setMobileMenuOpen(false);
-        setOpenDesktopDropdownId(null);
-        setShowPresencePopover(false);
+        setShowAuthMenu(false);
       }
     };
     const handleClickOutside = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (desktopNavRef.current && !desktopNavRef.current.contains(target)) {
-        setOpenDesktopDropdownId(null);
-      }
-      const inDesktopPresence = desktopPresenceRef.current?.contains(target);
-      const inMobilePresence = mobilePresenceRef.current?.contains(target);
-      if (!inDesktopPresence && !inMobilePresence) {
-        setShowPresencePopover(false);
+      if (authMenuRef.current && !authMenuRef.current.contains(target)) {
+        setShowAuthMenu(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -184,7 +172,94 @@ export const Navbar: React.FC<NavbarProps> = ({
     };
   }, [showLogoutConfirmModal]);
 
-  // Determine admin user permissions for dynamic admin sub-menus
+  const handleConfirmLogout = async () => {
+    if (isLoggingOut) return;
+    setIsLoggingOut(true);
+    try {
+      await onLogout?.();
+    } finally {
+      setIsLoggingOut(false);
+      setShowLogoutConfirmModal(false);
+      setMobileMenuOpen(false);
+      setShowAuthMenu(false);
+    }
+  };
+
+  const handleShareSite = () => {
+    setMobileMenuOpen(false);
+    setShowAuthMenu(false);
+    setShowShareModal(true);
+  };
+
+  const handleGoHome = () => {
+    setIsAboutActive(false);
+    setCurrentView('home');
+  };
+
+  const handleGoAbout = () => {
+    setIsAboutActive(true);
+    setMobileMenuOpen(false);
+    setShowAuthMenu(false);
+    if (onSelectAbout) {
+      onSelectAbout();
+    } else {
+      setCurrentView('home');
+      window.setTimeout(() => {
+        document.getElementById('about-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 100);
+    }
+  };
+
+  const brandName = campaignSettings.siteTexts?.brandName || 'قافلة القائم';
+  const brandSubtitle = campaignSettings.siteTexts?.brandSubtitle || 'للحج والعمرة والزيارة';
+  const activeSocialLinks = getActiveSocialLinks(campaignSettings.socialAccounts);
+
+  // Desktop 5 primary links strictly matching user specification
+  const desktopLinks = [
+    {
+      id: 'home',
+      label: 'الرئيسية',
+      isActive: currentView === 'home' && !isAboutActive,
+      onClick: handleGoHome,
+    },
+    {
+      id: 'packages',
+      label: 'الباقات والرحلات',
+      isActive: currentView === 'packages',
+      onClick: () => {
+        setIsAboutActive(false);
+        onSelectPackageHighlight?.(null);
+        setCurrentView('packages');
+      },
+    },
+    {
+      id: 'guide',
+      label: 'مناسك الحج',
+      isActive: currentView === 'guide',
+      onClick: () => {
+        setIsAboutActive(false);
+        onSelectGuideSubTab?.('all');
+        setCurrentView('guide');
+      },
+    },
+    {
+      id: 'about',
+      label: 'من نحن',
+      isActive: currentView === 'home' && isAboutActive,
+      onClick: handleGoAbout,
+    },
+    {
+      id: 'contact',
+      label: 'تواصل معنا',
+      isActive: currentView === 'contact',
+      onClick: () => {
+        setIsAboutActive(false);
+        setCurrentView('contact');
+      },
+    },
+  ];
+
+  // Role-based Admin sub-items for Mobile Drawer
   const roleTemplates = campaignSettings.rolePermissionTemplates;
   const isMasterAdmin = isGeneralAdminUser(currentAdminUser);
   const canManagePilgrims = Boolean(
@@ -215,7 +290,6 @@ export const Navbar: React.FC<NavbarProps> = ({
       normalizeOfficialRole(currentAdminUser?.role) === 'الإشراف المالي'
   );
 
-  // Build dynamic Admin sub-items strictly according to the logged-in supervisor's permissions
   const adminSubItems: SubMenuItem[] = [];
   if (adminLoggedIn) {
     adminSubItems.push({
@@ -285,76 +359,52 @@ export const Navbar: React.FC<NavbarProps> = ({
             onSelectAdminSubTab?.('healthList');
             setCurrentView('admin');
           },
-        },
-        {
-          id: 'admin-companions',
-          label: 'كشف المرافقين والمحارم',
-          subtitle: 'العوائل والمرافقون وتخصيص التقارير',
-          icon: Users,
-          isActive: currentView === 'admin' && adminSubTab === 'companionsList',
-          onSelect: () => {
-            onSelectAdminSubTab?.('companionsList');
-            setCurrentView('admin');
-          },
         }
       );
     }
     if (canManageReligious) {
+      adminSubItems.push({
+        id: 'admin-manasik-guide',
+        label: 'إدارة دليل المناسك',
+        subtitle: 'المراحل، المناسك التفاعلية، الأدعية والتنبيهات',
+        icon: BookOpen,
+        isActive: currentView === 'admin' && (adminSubTab === 'manasikGuide' || adminSubTab === 'hajjTimeline'),
+        onSelect: () => {
+          onSelectAdminSubTab?.('manasikGuide');
+          setCurrentView('admin');
+        },
+      });
+    }
+    if (canManageAnnouncements || isMasterAdmin) {
       adminSubItems.push(
         {
-          id: 'admin-religious',
-          label: 'الإرشاد الديني',
-          subtitle: 'كشف المراجع وبرامج التوعية',
-          icon: Compass,
-          isActive: currentView === 'admin' && adminSubTab === 'marjiList',
+          id: 'admin-announcements',
+          label: 'الإعلانات والدروس',
+          subtitle: 'المستجدات والمرئيات وبث يوتيوب',
+          icon: Megaphone,
+          isActive: currentView === 'admin' && adminSubTab === 'announcements',
           onSelect: () => {
-            onSelectAdminSubTab?.('marjiList');
+            onSelectAdminSubTab?.('announcements');
             setCurrentView('admin');
           },
         },
         {
-          id: 'admin-manasik-guide',
-          label: 'إدارة دليل المناسك (الإرشاد الديني)',
-          subtitle: 'المراحل، المناسك التفاعلية، الأدعية والتنبيهات',
-          icon: BookOpen,
-          isActive:
-            currentView === 'admin' &&
-            (adminSubTab === 'manasikGuide' || adminSubTab === 'hajjTimeline'),
+          id: 'admin-notifications',
+          label: 'إدارة الإشعارات',
+          subtitle: 'بث الرسائل الفورية والمجدولة للحجاج',
+          icon: Bell,
+          isActive: currentView === 'admin' && adminSubTab === 'notifications',
           onSelect: () => {
-            onSelectAdminSubTab?.('manasikGuide');
+            onSelectAdminSubTab?.('notifications');
             setCurrentView('admin');
           },
         }
       );
     }
-    if (canManageAnnouncements || isMasterAdmin) {
-      adminSubItems.push({
-        id: 'admin-announcements',
-        label: 'الإعلانات والدروس',
-        subtitle: 'المستجدات والمرئيات وبث يوتيوب',
-        icon: Megaphone,
-        isActive: currentView === 'admin' && adminSubTab === 'announcements',
-        onSelect: () => {
-          onSelectAdminSubTab?.('announcements');
-          setCurrentView('admin');
-        },
-      });
-      adminSubItems.push({
-        id: 'admin-notifications',
-        label: 'إدارة الإشعارات',
-        subtitle: 'بث الرسائل الفورية والمجدولة للحجاج',
-        icon: Bell,
-        isActive: currentView === 'admin' && adminSubTab === 'notifications',
-        onSelect: () => {
-          onSelectAdminSubTab?.('notifications');
-          setCurrentView('admin');
-        },
-      });
-    }
     if (canManageFinance) {
       adminSubItems.push({
         id: 'admin-finance',
-        label: 'الإدارة المالية',
+        label: 'الإدارة المالية والباقات',
         subtitle: 'كشف المدفوعات وإدارة الباقات',
         icon: CreditCard,
         isActive: currentView === 'admin' && (adminSubTab === 'paymentsList' || adminSubTab === 'packages'),
@@ -365,26 +415,11 @@ export const Navbar: React.FC<NavbarProps> = ({
       });
     }
     adminSubItems.push({
-      id: 'admin-knowledge-base',
-      label: 'بنك المعلومات (قاعدة المعرفة)',
-      subtitle: 'الإجابات المعتمدة وتغذية مرشد القائم الذكي',
-      icon: BookOpen,
-      isActive:
-        currentView === 'admin' &&
-        (adminSubTab === 'knowledgeBase' || adminSubTab === 'advisorManager'),
-      onSelect: () => {
-        onSelectAdminSubTab?.('knowledgeBase');
-        setCurrentView('admin');
-      },
-    });
-    adminSubItems.push({
       id: 'admin-settings',
       label: 'إعدادات القافلة',
       subtitle: isSuperAdminUser(currentAdminUser) ? 'الإعدادات والمشرفون وسجل التدقيق' : 'إعدادات القافلة والتواصل',
       icon: Settings,
-      isActive:
-        currentView === 'admin' &&
-        (adminSubTab === 'settings' || adminSubTab === 'staff' || adminSubTab === 'activityLog'),
+      isActive: currentView === 'admin' && (adminSubTab === 'settings' || adminSubTab === 'staff' || adminSubTab === 'activityLog'),
       onSelect: () => {
         onSelectAdminSubTab?.('settings');
         setCurrentView('admin');
@@ -392,7 +427,6 @@ export const Navbar: React.FC<NavbarProps> = ({
     });
   }
 
-  // Build Packages Sub-Items from real packages data
   const packageSubItems: SubMenuItem[] = [
     {
       id: 'pkg-all',
@@ -411,78 +445,31 @@ export const Navbar: React.FC<NavbarProps> = ({
       .map((pkg) => {
         const isAir = (pkg.transport || '').includes('طيران') || (pkg.title || '').includes('طيران');
         return {
-        id: `pkg-${pkg.id}`,
-        label: pkg.title,
-        subtitle: `${pkg.price} · ${pkg.transport}`,
-        icon: isAir ? Plane : Bus,
-        isActive: currentView === 'packages' && highlightedPackageId === pkg.id,
-        onSelect: () => {
-          onSelectPackageHighlight?.(pkg.id);
-          setCurrentView('packages');
-        },
-      };
-    }),
+          id: `pkg-${pkg.id}`,
+          label: pkg.title,
+          subtitle: `${pkg.price} · ${pkg.transport}`,
+          icon: isAir ? Plane : Bus,
+          isActive: currentView === 'packages' && highlightedPackageId === pkg.id,
+          onSelect: () => {
+            onSelectPackageHighlight?.(pkg.id);
+            setCurrentView('packages');
+          },
+        };
+      }),
     {
       id: 'pkg-register',
       label: 'التسجيل والالتحاق بالقافلة',
       subtitle: 'تعبئة استمارة التسجيل الإلكتروني',
       icon: UserPlus,
       isActive: currentView === 'register',
-      onSelect: () => {
-        setCurrentView('register');
-      },
-    },
-  ];
-
-  // Build Pilgrim Portal Sub-Items
-  const portalSubItems: SubMenuItem[] = [
-    {
-      id: 'portal-inquiry',
-      label: 'الاستعلام عن حالة الطلب والقبول',
-      subtitle: 'التحقق برقم الهوية ورقم التسجيل المرجعي',
-      icon: UserCheck,
-      isActive: currentView === 'portal',
-      onSelect: () => setCurrentView('portal'),
-    },
-    {
-      id: 'portal-receipt',
-      label: 'رفع وإرفاق إيصال السداد',
-      subtitle: 'تأكيد الدفعة المالية وإصدار العضوية',
-      icon: CreditCard,
-      isActive: false,
-      onSelect: () => setCurrentView('portal'),
-    },
-    {
-      id: 'portal-housing-transport',
-      label: 'بيانات السكن والحافلة والطيران',
-      subtitle: 'معرفة رقم الغرفة ومقعد الحافلة أو الرحلة',
-      icon: Hotel,
-      isActive: false,
-      onSelect: () => setCurrentView('portal'),
-    },
-    {
-      id: 'portal-manasik',
-      label: 'متابعة مناسكي وأعمالي',
-      subtitle: 'قائمة التحقق التفاعلية المحفوظة برقم الهوية',
-      icon: CheckSquare,
-      isActive: false,
-      onSelect: () => setCurrentView('portal'),
-    },
-    {
-      id: 'portal-new-register',
-      label: 'تسجيل حاج جديد في القافلة',
-      subtitle: 'الانتقال إلى نموذج التسجيل المباشر',
-      icon: UserPlus,
-      isActive: currentView === 'register',
       onSelect: () => setCurrentView('register'),
     },
   ];
 
-  // Build Guide Sub-Items mapped to real GuideView tabs (Educational Reference Only)
   const guideSubItems: SubMenuItem[] = [
     {
       id: 'guide-all',
-      label: 'جميع المراحل (الدليل المرجعي الشامل)',
+      label: 'جميع المراحل (الدليل المرجعي)',
       subtitle: 'تصفح مراحل الحج والأدعية وتوجيهات القافلة',
       icon: BookOpen,
       isActive: currentView === 'guide' && guideSubTab === 'all',
@@ -494,7 +481,6 @@ export const Navbar: React.FC<NavbarProps> = ({
     {
       id: 'guide-day1',
       label: '8 ذو الحجة — يوم التروية',
-      subtitle: 'الإحرام والتوجه إلى مشعر منى',
       icon: Calendar,
       isActive: currentView === 'guide' && guideSubTab === 'day1',
       onSelect: () => {
@@ -505,7 +491,6 @@ export const Navbar: React.FC<NavbarProps> = ({
     {
       id: 'guide-day2',
       label: '9 ذو الحجة — يوم عرفة',
-      subtitle: 'الوقوف بعرفة والنفرة إلى مزدلفة',
       icon: Compass,
       isActive: currentView === 'guide' && guideSubTab === 'day2',
       onSelect: () => {
@@ -516,7 +501,6 @@ export const Navbar: React.FC<NavbarProps> = ({
     {
       id: 'guide-day3',
       label: '10 ذو الحجة — يوم العيد',
-      subtitle: 'رمي جمرة العقبة وأعمال يوم النحر',
       icon: Calendar,
       isActive: currentView === 'guide' && guideSubTab === 'day3',
       onSelect: () => {
@@ -525,31 +509,8 @@ export const Navbar: React.FC<NavbarProps> = ({
       },
     },
     {
-      id: 'guide-day4',
-      label: 'أيام التشريق بمنى',
-      subtitle: 'المبيت بمنى ورمي الجمرات الثلاث',
-      icon: Calendar,
-      isActive: currentView === 'guide' && guideSubTab === 'day4',
-      onSelect: () => {
-        onSelectGuideSubTab?.('day4');
-        setCurrentView('guide');
-      },
-    },
-    {
-      id: 'guide-day5',
-      label: 'طواف الوداع والختام',
-      subtitle: 'ختام أعمال الحج والاستعداد للمغادرة',
-      icon: BookOpen,
-      isActive: currentView === 'guide' && guideSubTab === 'day5',
-      onSelect: () => {
-        onSelectGuideSubTab?.('day5');
-        setCurrentView('guide');
-      },
-    },
-    {
       id: 'guide-checklist',
       label: 'حقيبة وتجهيزات الحاج',
-      subtitle: 'قائمة المستلزمات والوثائق والأدوية',
       icon: CheckSquare,
       isActive: currentView === 'guide' && guideSubTab === 'checklist',
       onSelect: () => {
@@ -559,16 +520,14 @@ export const Navbar: React.FC<NavbarProps> = ({
     },
   ];
 
-  // Construct Main Navigation Items
-  // Note: "لوحة التحكم (مدير)" is only shown as an administrative control panel item when adminLoggedIn is true
   const mainMenuItems: MainMenuItem[] = [
     {
       id: 'home',
       label: 'الرئيسية',
       subtitle: 'الصفحة الرئيسية ومستجدات القافلة',
       icon: HomeIcon,
-      isActive: currentView === 'home',
-      onMainSelect: () => setCurrentView('home'),
+      isActive: currentView === 'home' && !isAboutActive,
+      onMainSelect: handleGoHome,
     },
     {
       id: 'packages',
@@ -583,17 +542,8 @@ export const Navbar: React.FC<NavbarProps> = ({
       subItems: packageSubItems,
     },
     {
-      id: 'portal',
-      label: 'بوابة الحاج',
-      subtitle: 'الاستعلام عن الطلب والسكن والمقعد',
-      icon: UserCheck,
-      isActive: currentView === 'portal',
-      onMainSelect: () => setCurrentView('portal'),
-      subItems: portalSubItems,
-    },
-    {
       id: 'guide',
-      label: 'دليل المناسك',
+      label: 'مناسك الحج',
       subtitle: 'الدليل المرجعي لمناسك الحج وحقيبة الحاج',
       icon: BookOpen,
       isActive: currentView === 'guide',
@@ -601,12 +551,12 @@ export const Navbar: React.FC<NavbarProps> = ({
       subItems: guideSubItems,
     },
     {
-      id: 'ai-advisor',
-      label: 'مرشد القائم الذكي',
-      subtitle: 'المساعد الرسمي المعتمد لاستفسارات الحج والعمرة',
-      icon: Sparkles,
-      isActive: currentView === 'ai-advisor',
-      onMainSelect: () => setCurrentView('ai-advisor'),
+      id: 'about',
+      label: 'من نحن',
+      subtitle: 'رسالة قافلة القائم ومميزات خدماتنا',
+      icon: Info,
+      isActive: currentView === 'home' && isAboutActive,
+      onMainSelect: handleGoAbout,
     },
     {
       id: 'contact',
@@ -616,11 +566,27 @@ export const Navbar: React.FC<NavbarProps> = ({
       isActive: currentView === 'contact',
       onMainSelect: () => setCurrentView('contact'),
     },
+    {
+      id: 'portal',
+      label: 'بوابة الحاج',
+      subtitle: 'الاستعلام عن الطلب والسكن والمقعد',
+      icon: UserCheck,
+      isActive: currentView === 'portal',
+      onMainSelect: () => setCurrentView('portal'),
+    },
+    {
+      id: 'ai-advisor',
+      label: 'مرشد القائم الذكي',
+      subtitle: 'المساعد الرسمي المعتمد لاستفسارات الحج والعمرة',
+      icon: Sparkles,
+      isActive: currentView === 'ai-advisor',
+      onMainSelect: () => setCurrentView('ai-advisor'),
+    },
     ...(adminLoggedIn
       ? [
           {
             id: 'admin',
-            label: 'لوحة التحكم (مدير)',
+            label: 'لوحة التحكم',
             subtitle: 'إدارة الحجاج والعمليات التشغيلية',
             icon: Shield,
             isActive: currentView === 'admin',
@@ -631,551 +597,217 @@ export const Navbar: React.FC<NavbarProps> = ({
       : []),
   ];
 
-  const handleDesktopMouseEnter = (itemId: string, hasSub: boolean) => {
-    if (closeDropdownTimerRef.current) {
-      window.clearTimeout(closeDropdownTimerRef.current);
-      closeDropdownTimerRef.current = null;
-    }
-    if (hasSub) {
-      setOpenDesktopDropdownId(itemId);
-    } else {
-      setOpenDesktopDropdownId(null);
-    }
-  };
-
-  const handleDesktopMouseLeave = () => {
-    closeDropdownTimerRef.current = window.setTimeout(() => {
-      setOpenDesktopDropdownId(null);
-    }, 160);
-  };
-
-  const brandName = campaignSettings.siteTexts?.brandName || 'قافلة القائم';
-  const brandSubtitle = campaignSettings.siteTexts?.brandSubtitle || 'للحج والعمرة والزيارة';
-  const activeSocialLinks = getActiveSocialLinks(campaignSettings.socialAccounts);
-
   return (
     <>
-      <header className="sticky top-0 z-50 w-full max-w-[100vw] bg-white dark:bg-[#0B1221]/95 backdrop-blur-xl border-b border-[#CBD5E1] dark:border-slate-800/90 text-[#0F172A] dark:text-white shadow-[0_2px_12px_rgba(15,23,42,0.07)] dark:shadow-xl relative after:absolute after:inset-x-0 after:bottom-0 after:h-px after:bg-gradient-to-r after:from-transparent after:via-amber-500/50 dark:after:via-amber-500/35 after:to-transparent transition-colors duration-200">
+      <header
+        className={`sticky top-0 z-50 w-full transition-all duration-300 ${
+          isScrolled
+            ? 'bg-white/95 dark:bg-[#0B1221]/95 backdrop-blur-xl border-b border-slate-200/90 dark:border-slate-800/90 shadow-sm'
+            : 'bg-white/75 dark:bg-[#0B1221]/75 backdrop-blur-md border-b border-slate-200/50 dark:border-slate-800/50'
+        }`}
+      >
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8">
+          <div className="flex items-center justify-between h-16 sm:h-[68px] gap-2 sm:gap-4">
+            {/* ZONE 1 (RTL Visual Far Right / أقصى اليمين): Prominent Register/Login CTA + Mobile Menu */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0" ref={authMenuRef}>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowAuthMenu((prev) => !prev)}
+                  aria-expanded={showAuthMenu}
+                  aria-haspopup="menu"
+                  className="h-9 sm:h-10 px-3 sm:px-4 rounded-xl bg-[#D97706] hover:bg-[#B45309] dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-slate-950 font-bold text-xs sm:text-sm shadow-xs hover:shadow-sm transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer active:scale-[0.98]"
+                >
+                  {adminLoggedIn ? (
+                    <>
+                      <Shield className="w-4 h-4 shrink-0" />
+                      <span>حسابي / الإدارة</span>
+                    </>
+                  ) : (
+                    <>
+                      <LogIn className="w-4 h-4 shrink-0" />
+                      <span>التسجيل / الدخول</span>
+                    </>
+                  )}
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 shrink-0 transition-transform duration-200 ${
+                      showAuthMenu ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
 
-        {/* Executive Top Utility Bar — Crisp Dark Charcoal (#1E293B) with Gold/White Contrast in Light Mode */}
-        <div className="w-full bg-[#1E293B] dark:bg-gradient-to-r dark:from-[#080D1A] dark:via-[#0E172A] dark:to-[#080D1A] border-b border-amber-500/40 dark:border-amber-500/20 text-slate-100 dark:text-slate-200 px-3 sm:px-4 lg:px-8 py-1.5 text-xs transition-colors">
-          <div className="w-full max-w-[1440px] mx-auto flex flex-wrap justify-between items-center gap-x-3 gap-y-1.5 min-w-0">
-            {/* Right: Campaign Announcement Only (no license badge or trailing dot) */}
-            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 max-w-full">
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
-              <span className="font-bold text-amber-300 leading-snug truncate">
-                {campaignSettings.siteTexts?.topBarAnnouncement || 'قافلة القائم للحج والعمرة - موسم 1448هـ'}
-              </span>
-            </div>
-
-            {/* Center/Flexible: Enabled Official Social Media Icons Only */}
-            {activeSocialLinks.length > 0 && (
-              <div
-                className="flex items-center flex-wrap justify-center gap-1.5 order-3 sm:order-2 w-full sm:w-auto pt-1 sm:pt-0 border-t border-slate-700/80 sm:border-t-0"
-                aria-label="حسابات التواصل الاجتماعي لقافلة القائم"
-              >
-                {activeSocialLinks.map((item) => (
-                  <a
-                    key={item.key}
-                    href={item.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title={item.tooltip}
-                    aria-label={item.tooltip}
-                    className="group relative w-6 h-6 sm:w-[26px] sm:h-[26px] rounded-lg bg-slate-800/95 hover:bg-amber-500 dark:bg-slate-900/90 dark:hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-400/35 hover:border-amber-400 flex items-center justify-center transition-all duration-150 hover:scale-105 shadow-2xs shrink-0"
-                  >
-                    <SocialPlatformIcon platform={item.key} className="w-3.5 h-3.5" />
-                    <span className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity duration-150 absolute top-full mt-1.5 left-1/2 -translate-x-1/2 z-[70] px-2 py-1 rounded-lg bg-slate-900 dark:bg-slate-950 text-amber-300 border border-amber-500/40 text-[10px] font-bold whitespace-nowrap shadow-lg hidden sm:block">
-                      {item.labelAr}
-                      {item.displayHandle ? (
-                        <span className="text-slate-200 font-mono mr-1" dir="ltr">
-                          {item.displayHandle}
-                        </span>
-                      ) : null}
-                    </span>
-                  </a>
-                ))}
-              </div>
-            )}
-
-            {/* Left: Phone & Location */}
-            <div className="flex items-center gap-2 shrink-0 order-2 sm:order-3">
-              <a
-                href={`tel:${campaignSettings.phone}`}
-                className="hover:text-white dark:hover:text-amber-300 transition-colors flex items-center gap-1 font-mono tabular-nums font-bold text-amber-300 dark:text-amber-400 whitespace-nowrap"
-                dir="ltr"
-              >
-                <Phone className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
-                <span>{campaignSettings.phone}</span>
-              </a>
-              {campaignSettings.siteTexts?.topBarSubtext?.trim() && (
-                <>
-                  <span className="hidden sm:inline text-slate-500 dark:text-slate-600">·</span>
-                  <span className="hidden sm:inline text-slate-300 dark:text-slate-400 whitespace-nowrap">
-                    {campaignSettings.siteTexts.topBarSubtext}
-                  </span>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Main Header Container */}
-        <div className="w-full max-w-[1440px] mx-auto px-3 sm:px-4 lg:px-8">
-          <div className="flex items-center justify-between h-16 sm:h-[72px] gap-2 xl:gap-2.5 2xl:gap-4 min-w-0">
-            {/* Zone 1: Compact Brand Identity Lockup */}
-            <button
-              type="button"
-              onClick={() => setCurrentView('home')}
-              className="flex items-center gap-2 sm:gap-2.5 text-right cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded-xl p-1 -mr-1 min-w-0 shrink-0 max-w-[52vw] sm:max-w-[240px] xl:max-w-[190px] 2xl:max-w-[230px]"
-            >
-              <div className="w-9 h-9 sm:w-11 sm:h-11 bg-white rounded-xl p-1 sm:p-1.5 shadow-sm dark:shadow-md flex items-center justify-center border border-amber-500/45 group-hover:border-amber-500 dark:group-hover:border-amber-400 group-hover:scale-[1.03] transition-all duration-200 overflow-hidden shrink-0">
-                <img
-                  src="/assets/aistudio/Screenshot_20261107_174409_com_instagram_android_InstagramMainActivity_441b738d.png"
-                  alt="شعار قافلة القائم"
-                  className="w-full h-full object-contain"
-                />
-              </div>
-              <div className="min-w-0 space-y-0.5">
-                <span className="text-sm sm:text-base 2xl:text-lg font-black tracking-tight text-slate-900 dark:text-white group-hover:text-amber-700 dark:group-hover:text-amber-300 transition-colors block leading-tight truncate">
-                  {brandName}
-                </span>
-                <span className="text-[10px] sm:text-[11px] text-amber-700 dark:text-amber-400/90 font-semibold block leading-tight truncate">
-                  {brandSubtitle}
-                </span>
-              </div>
-            </button>
-
-            {/* Zone 2: Desktop Horizontal Navigation (xl+ / >=1280px) */}
-            <nav
-              ref={desktopNavRef}
-              aria-label="القائمة الرئيسية للموقع"
-              className="hidden xl:flex items-center justify-center gap-1 2xl:gap-1.5 min-w-0 flex-1"
-            >
-              {mainMenuItems.map((item) => {
-                const Icon = item.icon;
-                const hasSub = Boolean(item.subItems && item.subItems.length > 0);
-                const isDropdownOpen = openDesktopDropdownId === item.id;
-                const alignLeftEdge = item.id === 'admin' || item.id === 'guide';
-
-                return (
+                {showAuthMenu && (
                   <div
-                    key={item.id}
-                    className="relative shrink-0"
-                    onMouseEnter={() => handleDesktopMouseEnter(item.id, hasSub)}
-                    onMouseLeave={handleDesktopMouseLeave}
+                    role="menu"
+                    className="absolute right-0 top-full mt-2 w-72 max-w-[calc(100vw-1.5rem)] bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl p-2 z-50 text-right space-y-1 animate-fadeIn"
                   >
-                    <div
-                      className={`h-9 2xl:h-10 rounded-xl border transition-all duration-200 flex items-center relative overflow-hidden ${
-                        item.isActive
-                          ? 'bg-amber-50 dark:bg-gradient-to-l dark:from-amber-500/[0.16] dark:via-[#131F38] dark:to-[#0E172A] border-amber-500 dark:border-amber-500/50 text-[#92400E] dark:text-amber-300 shadow-xs dark:shadow-[0_0_20px_-6px_rgba(245,158,11,0.28)]'
-                          : isDropdownOpen
-                          ? 'bg-amber-50/70 dark:bg-[#131F38] border-amber-500/60 dark:border-amber-500/35 text-[#0F172A] dark:text-white'
-                          : 'bg-[#F8FAFC] dark:bg-[#10192D]/70 hover:bg-amber-50/70 dark:hover:bg-[#142038] border-[#CBD5E1] dark:border-slate-800/80 hover:border-amber-500/60 dark:hover:border-slate-700 text-[#1E293B] dark:text-slate-200 hover:text-[#0F172A] dark:hover:text-white'
-                      }`}
-                    >
-                      {/* Subtle bottom gold indicator bar for active desktop item */}
-                      {item.isActive && (
-                        <span className="absolute bottom-0 right-2 left-2 h-0.5 bg-gradient-to-r from-amber-500 via-amber-600 to-orange-500 dark:from-amber-400 dark:via-amber-500 dark:to-orange-500 rounded-full" />
-                      )}
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          item.onMainSelect();
-                          setOpenDesktopDropdownId(null);
-                        }}
-                        className={`h-full flex items-center gap-1.5 text-xs 2xl:text-[13px] font-bold whitespace-nowrap cursor-pointer focus-visible:outline-none active:scale-[0.98] transition-transform ${
-                          hasSub ? 'pr-2.5 pl-1 2xl:pr-3 2xl:pl-1.5' : 'px-2.5 2xl:px-3'
-                        }`}
-                      >
-                        <Icon
-                          className={`w-3.5 h-3.5 shrink-0 transition-colors ${
-                            item.isActive
-                              ? 'text-amber-700 dark:text-amber-400'
-                              : 'text-amber-600 dark:text-amber-400/85'
-                          }`}
-                        />
-                        {item.id === 'admin' ? (
-                          <span>
-                            لوحة التحكم
-                            <span className="hidden 2xl:inline"> (مدير)</span>
+                    {adminLoggedIn && currentAdminUser && (
+                      <div className="px-3 py-2.5 mb-1 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/25">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-black text-emerald-800 dark:text-emerald-300 truncate">
+                            {currentAdminUser.fullName || currentAdminUser.username}
                           </span>
-                        ) : (
-                          <span>{item.label}</span>
-                        )}
-                      </button>
-
-                      {hasSub && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setOpenDesktopDropdownId((prev) => (prev === item.id ? null : item.id));
-                          }}
-                          aria-expanded={isDropdownOpen}
-                          aria-label={`القوائم الفرعية لـ ${item.label}`}
-                          className="pl-2 pr-0.5 h-full flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-400 transition-colors cursor-pointer focus-visible:outline-none"
-                        >
-                          <ChevronDown
-                            className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                              isDropdownOpen ? 'rotate-180 text-amber-700 dark:text-amber-400' : ''
-                            }`}
-                          />
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Desktop Dropdown Panel for Sub-Menus (Viewport-Safe RTL Alignment) */}
-                    {hasSub && (
-                      <div
-                        className={`absolute top-full pt-2 w-72 max-w-[calc(100vw-2rem)] z-50 transition-all duration-200 ${
-                          alignLeftEdge ? 'left-0 origin-top-left' : 'right-0 origin-top-right'
-                        } ${
-                          isDropdownOpen
-                            ? 'opacity-100 translate-y-0 pointer-events-auto'
-                            : 'opacity-0 -translate-y-1.5 pointer-events-none'
-                        }`}
-                      >
-                        <div className="bg-white dark:bg-[#0B1221]/98 backdrop-blur-2xl border border-[#CBD5E1] dark:border-amber-500/35 rounded-2xl p-2.5 shadow-[0_14px_34px_rgba(15,23,42,0.14)] dark:shadow-2xl space-y-1.5 text-right">
-                          <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-[#CBD5E1] dark:border-slate-800/90">
-                            <span className="text-[11px] font-bold text-[#B45309] dark:text-amber-400 flex items-center gap-1.5">
-                              <CornerDownLeft className="w-3 h-3" />
-                              <span>{item.label}</span>
-                            </span>
-                            <span className="text-[10px] font-mono tabular-nums text-[#475569] dark:text-slate-400">
-                              {item.subItems?.length} خيارات
-                            </span>
-                          </div>
-
-                          <div className="space-y-1 max-h-[360px] overflow-y-auto pr-1">
-                            {item.subItems?.map((sub) => {
-                              const SubIcon = sub.icon;
-                              return (
-                                <button
-                                  key={sub.id}
-                                  type="button"
-                                  onClick={() => {
-                                    sub.onSelect();
-                                    setOpenDesktopDropdownId(null);
-                                  }}
-                                  className={`w-full text-right px-3 py-2.5 rounded-xl border transition-all duration-150 flex items-center justify-between gap-2.5 relative overflow-hidden group cursor-pointer active:scale-[0.99] ${
-                                    sub.isActive
-                                      ? 'bg-amber-50 dark:bg-gradient-to-l dark:from-amber-500/[0.16] dark:via-[#131F38] dark:to-[#0D1628] border-amber-500 dark:border-amber-500/45 text-[#92400E] dark:text-amber-300 shadow-xs'
-                                      : 'bg-[#F8FAFC] dark:bg-[#0E172A]/80 hover:bg-amber-50/75 dark:hover:bg-[#14223D] border-[#CBD5E1] dark:border-slate-800/70 hover:border-amber-500/60 dark:hover:border-slate-700 text-[#1E293B] dark:text-slate-200 hover:text-[#0F172A] dark:hover:text-white'
-                                  }`}
-                                >
-                                  {sub.isActive && (
-                                    <span className="absolute right-0 top-2 bottom-2 w-1 bg-gradient-to-b from-amber-400 via-amber-500 to-orange-500 rounded-l-full" />
-                                  )}
-                                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                    <div
-                                      className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
-                                        sub.isActive
-                                          ? 'bg-amber-500 text-slate-950 border-amber-400'
-                                          : 'bg-white dark:bg-[#080D1A] text-amber-700 dark:text-amber-400/80 border-slate-200 dark:border-slate-800 group-hover:text-amber-600 dark:group-hover:text-amber-300'
-                                      }`}
-                                    >
-                                      <SubIcon className="w-3.5 h-3.5" />
-                                    </div>
-                                    <div className="min-w-0 flex-1">
-                                      <span className="text-xs font-bold block leading-snug">
-                                        {sub.label}
-                                      </span>
-                                      {sub.subtitle && (
-                                        <span className="text-[10px] text-slate-500 dark:text-slate-400 block mt-0.5 leading-normal">
-                                          {sub.subtitle}
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                </button>
-                              );
-                            })}
-                          </div>
-
-                          {/* Account Management Logout Option inside Admin Desktop Dropdown */}
-                          {item.id === 'admin' && adminLoggedIn && (
-                            <div className="pt-2 mt-1.5 border-t border-slate-200 dark:border-slate-800/90 space-y-1.5">
-                              <span className="px-2 text-[10px] font-bold text-slate-500 dark:text-slate-400 block">
-                                إدارة الحساب
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenDesktopDropdownId(null);
-                                  setShowLogoutConfirmModal(true);
-                                }}
-                                className="w-full text-right px-3 py-2.5 rounded-xl bg-rose-50 dark:bg-gradient-to-l dark:from-rose-500/[0.12] dark:via-[#10192D] dark:to-[#0D1526] hover:bg-rose-100 dark:hover:from-rose-500/[0.22] dark:hover:via-[#161F36] border border-rose-200 dark:border-rose-500/30 hover:border-rose-300 dark:hover:border-rose-400/50 transition-all duration-200 flex items-center justify-between gap-2.5 group cursor-pointer active:scale-[0.98]"
-                              >
-                                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                  <div className="w-7 h-7 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-600 dark:text-rose-400 group-hover:bg-rose-500/25 flex items-center justify-center shrink-0 transition-colors">
-                                    <LogOut className="w-3.5 h-3.5" />
-                                  </div>
-                                  <div className="min-w-0 flex-1">
-                                    <span className="text-xs font-bold text-rose-700 dark:text-rose-300 block leading-snug">
-                                      تسجيل الخروج
-                                    </span>
-                                    <span className="text-[10px] text-rose-600/80 dark:text-rose-300/75 block mt-0.5 leading-normal">
-                                      الخروج الآمن من حسابك
-                                    </span>
-                                  </div>
-                                </div>
-                              </button>
-                            </div>
-                          )}
+                          <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 shrink-0">
+                            {activeAdmins.length} متصل
+                          </span>
                         </div>
+                        <span className="text-[11px] text-slate-600 dark:text-slate-400 block truncate mt-0.5">
+                          {currentAdminUser.role || 'صاحب صلاحية'}
+                        </span>
                       </div>
                     )}
-                  </div>
-                );
-              })}
-            </nav>
 
-            {/* Zone 3: Desktop Utility Actions (Compact, Zero Duplication) */}
-            <div className="hidden xl:flex items-center gap-1.5 2xl:gap-2 shrink-0">
-              {adminLoggedIn && currentAdminUser ? (
-                <div className="relative" ref={desktopPresenceRef}>
-                  <button
-                    type="button"
-                    onClick={() => setShowPresencePopover((prev) => !prev)}
-                    aria-expanded={showPresencePopover}
-                    className="h-9 2xl:h-10 px-2.5 2xl:px-3 rounded-xl bg-emerald-50 dark:bg-gradient-to-l dark:from-emerald-500/[0.14] dark:via-[#10192D] dark:to-[#0D1526] hover:bg-emerald-100 dark:hover:from-emerald-500/[0.22] border border-emerald-500/40 hover:border-emerald-500 text-slate-800 dark:text-slate-200 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
-                    title="حساب المشرف والمتصلون الآن — اضغط للخيارات وتسجيل الخروج"
-                  >
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-                    <div className="text-right leading-tight max-w-[105px] 2xl:max-w-[140px] truncate">
-                      <span className="block text-[11px] 2xl:text-xs text-emerald-700 dark:text-emerald-300 font-black truncate">
-                        {currentAdminUser.fullName || currentAdminUser.username}
-                      </span>
-                      <span className="block text-[10px] text-slate-500 dark:text-slate-400 truncate">
-                        {currentAdminUser.role || 'صاحب صلاحية'}
-                      </span>
-                    </div>
-                    <ChevronDown
-                      className={`w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 transition-transform duration-200 ${
-                        showPresencePopover ? 'rotate-180' : ''
-                      }`}
-                    />
-                  </button>
-
-                  {showPresencePopover && (
-                    <div className="absolute left-0 top-full mt-2 w-80 max-w-[calc(100vw-2rem)] bg-white dark:bg-[#0B1221] border border-slate-200 dark:border-amber-500/30 rounded-2xl shadow-2xl p-4 z-50 text-right animate-fadeIn space-y-3">
-                      <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-                          <h4 className="text-sm font-black text-slate-900 dark:text-white truncate">
-                            المتصلون الآن بالنظام
-                          </h4>
-                        </div>
-                        <span className="px-2 py-0.5 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 rounded-lg text-xs font-mono font-bold shrink-0">
-                          {activeAdmins.length} مشرف نشط
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setShowAuthMenu(false);
+                        setCurrentView('register');
+                      }}
+                      className="w-full text-right px-3 py-2.5 rounded-xl hover:bg-amber-50 dark:hover:bg-slate-800/80 transition-colors flex items-center gap-3 cursor-pointer"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-amber-500/15 text-[#B45309] dark:text-amber-400 flex items-center justify-center shrink-0">
+                        <UserPlus className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <span className="text-xs font-bold text-slate-900 dark:text-white block">
+                          تسجيل حاج جديد
+                        </span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                          تعبئة استمارة الالتحاق بالقافلة
                         </span>
                       </div>
+                    </button>
 
-                      <div className="space-y-2 max-h-56 overflow-y-auto">
-                        {activeAdmins.map((adm) => (
-                          <div
-                            key={adm.id}
-                            className="bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 p-2.5 rounded-xl flex items-center justify-between gap-2"
-                          >
-                            <div className="min-w-0">
-                              <strong className="text-xs font-bold text-slate-900 dark:text-white block truncate">
-                                {adm.name}
-                              </strong>
-                              <span className="text-[10px] text-amber-700 dark:text-amber-400 block truncate">
-                                {adm.role}
-                              </span>
-                            </div>
-                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 shrink-0">
-                              متصل الآن
-                            </span>
-                          </div>
-                        ))}
-                        {activeAdmins.length === 0 && (
-                          <div className="text-center py-3 text-xs text-slate-500 dark:text-slate-400">
-                            لا يوجد مشرفون آخرون متصلون حالياً
-                          </div>
-                        )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setShowAuthMenu(false);
+                        setCurrentView('portal');
+                      }}
+                      className="w-full text-right px-3 py-2.5 rounded-xl hover:bg-amber-50 dark:hover:bg-slate-800/80 transition-colors flex items-center gap-3 cursor-pointer"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-sky-500/15 text-sky-700 dark:text-sky-400 flex items-center justify-center shrink-0">
+                        <UserCheck className="w-4 h-4" />
                       </div>
-
-                      {/* Integrated Actions inside Supervisor Account Menu */}
-                      <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowPresencePopover(false);
-                            setCurrentView('admin');
-                          }}
-                          className="w-full h-9 px-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 hover:bg-amber-100 dark:hover:bg-amber-500/20 border border-amber-500/35 text-amber-800 dark:text-amber-300 text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.98]"
-                        >
-                          <Shield className="w-3.5 h-3.5" />
-                          <span>فتح لوحة التحكم</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowPresencePopover(false);
-                            setShowLogoutConfirmModal(true);
-                          }}
-                          className="w-full h-9 px-3 rounded-xl bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 dark:hover:bg-rose-500/20 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.98]"
-                        >
-                          <LogOut className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-                          <span>تسجيل الخروج من الحساب</span>
-                        </button>
+                      <div className="min-w-0">
+                        <span className="text-xs font-bold text-slate-900 dark:text-white block">
+                          بوابة الحاج (الدخول والاستعلام)
+                        </span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                          متابعة الطلب والسكن والحافلة برقم الهوية
+                        </span>
                       </div>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setCurrentView('admin')}
-                  className={`h-9 2xl:h-10 px-2.5 2xl:px-3 rounded-xl border text-xs font-bold whitespace-nowrap transition-all duration-200 flex items-center gap-1.5 cursor-pointer shadow-2xs ${
-                    currentView === 'admin'
-                      ? 'bg-amber-50 dark:bg-gradient-to-l dark:from-amber-500/[0.16] dark:to-[#10192D] border-amber-500 text-[#92400E] dark:text-amber-300'
-                      : 'bg-white dark:bg-[#10192D] hover:bg-amber-50 dark:hover:bg-[#15223B] border-[#94A3B8] dark:border-slate-800 hover:border-amber-500 text-[#1E293B] dark:text-slate-300 hover:text-[#0F172A] dark:hover:text-amber-300'
-                  }`}
-                  title="دخول المشرفين والإدارة"
-                >
-                  <Lock className="w-3.5 h-3.5 text-[#D97706] dark:text-amber-400 shrink-0" />
-                  <span>دخول الإدارة</span>
-                </button>
-              )}
+                    </button>
 
-              {/* Visitor Theme Switcher Button (Desktop) */}
-              {onToggleTheme && (
-                <button
-                  type="button"
-                  onClick={onToggleTheme}
-                  className="h-9 w-9 2xl:h-10 2xl:w-10 rounded-xl bg-white dark:bg-[#10192D] hover:bg-amber-50 dark:hover:bg-[#16233E] text-[#D97706] dark:text-amber-400 hover:text-[#B45309] dark:hover:text-amber-300 transition-all duration-200 border border-[#94A3B8] dark:border-slate-800 hover:border-amber-500 flex items-center justify-center cursor-pointer active:scale-95 shadow-2xs shrink-0"
-                  title={theme === 'dark' ? 'التبديل إلى الوضع الفاتح (النهاري)' : 'التبديل إلى الوضع الداكن (الليلي)'}
-                  aria-label={theme === 'dark' ? 'التبديل إلى الوضع الفاتح' : 'التبديل إلى الوضع الداكن'}
-                >
-                  {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-                </button>
-              )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setShowAuthMenu(false);
+                        setCurrentView('ai-advisor');
+                      }}
+                      className="w-full text-right px-3 py-2.5 rounded-xl hover:bg-amber-50 dark:hover:bg-slate-800/80 transition-colors flex items-center gap-3 cursor-pointer"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-purple-500/15 text-purple-700 dark:text-purple-400 flex items-center justify-center shrink-0">
+                        <Sparkles className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <span className="text-xs font-bold text-slate-900 dark:text-white block">
+                          مرشد القائم الذكي
+                        </span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                          الاستفسارات الفقهية والإدارية الفورية
+                        </span>
+                      </div>
+                    </button>
 
+                    <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setShowAuthMenu(false);
+                        setCurrentView('admin');
+                      }}
+                      className="w-full text-right px-3 py-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors flex items-center gap-3 cursor-pointer"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 flex items-center justify-center shrink-0">
+                        <Lock className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <span className="text-xs font-bold text-slate-900 dark:text-white block">
+                          {adminLoggedIn ? 'فتح لوحة تحكم الإدارة' : 'دخول المشرفين والإدارة'}
+                        </span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                          {adminLoggedIn ? 'إدارة الحجاج والباقات والتقارير' : 'بوابة المصادقة الآمنة للمخولين'}
+                        </span>
+                      </div>
+                    </button>
+
+                    {adminLoggedIn && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setShowAuthMenu(false);
+                          setShowLogoutConfirmModal(true);
+                        }}
+                        className="w-full text-right px-3 py-2 rounded-xl hover:bg-rose-50 dark:hover:bg-rose-500/10 text-rose-700 dark:text-rose-300 transition-colors flex items-center gap-2.5 text-xs font-bold cursor-pointer"
+                      >
+                        <LogOut className="w-4 h-4 shrink-0" />
+                        <span>تسجيل الخروج</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Mobile Menu Trigger (<1024px) */}
               <button
                 type="button"
-                onClick={handleShareSite}
-                className="h-9 w-9 2xl:h-10 2xl:w-auto 2xl:px-3 rounded-xl bg-white dark:bg-[#10192D] hover:bg-amber-50 dark:hover:bg-[#16233E] text-[#1E293B] dark:text-amber-400 hover:text-[#92400E] dark:hover:text-amber-300 transition-all duration-200 border border-[#94A3B8] dark:border-slate-800 hover:border-amber-500 flex items-center justify-center gap-1.5 text-xs font-bold cursor-pointer active:scale-95 shadow-2xs shrink-0"
-                title="مشاركة الموقع"
-                aria-label="مشاركة الموقع"
+                onClick={() => setMobileMenuOpen(true)}
+                className="lg:hidden w-9 h-9 rounded-xl bg-slate-100/90 dark:bg-slate-800/80 hover:bg-amber-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-slate-700/80 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                aria-label="فتح القائمة الرئيسية"
+                aria-expanded={mobileMenuOpen}
               >
-                <Share2 className="w-4 h-4 text-[#D97706] dark:text-amber-400 shrink-0" />
-                <span className="hidden 2xl:inline whitespace-nowrap">مشاركة</span>
+                <Menu className="w-4 h-4" />
               </button>
-              <PWAInstallButton compact />
             </div>
 
-            {/* Mobile & Tablet Compact Action Bar (<1280px): Single Primary Supervisor Badge + Theme + Share + Menu */}
-            <div className="xl:hidden flex items-center gap-1 sm:gap-2 shrink-0">
-              {adminLoggedIn && currentAdminUser && (
-                <div className="relative" ref={mobilePresenceRef}>
-                  <button
-                    type="button"
-                    onClick={() => setShowPresencePopover((prev) => !prev)}
-                    aria-expanded={showPresencePopover}
-                    className="h-9 sm:h-10 px-2 sm:px-2.5 rounded-xl bg-emerald-50 dark:bg-[#10192D] hover:bg-emerald-100 dark:hover:bg-[#16233E] border border-emerald-500/40 text-slate-800 dark:text-slate-200 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
-                    title="حساب المشرف والمتصلون الآن — اضغط للخيارات وتسجيل الخروج"
-                  >
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-                    <div className="text-right leading-tight max-w-[68px] sm:max-w-[130px] truncate">
-                      <span className="block text-[11px] sm:text-xs text-emerald-700 dark:text-emerald-300 font-black truncate">
-                        {currentAdminUser.fullName || currentAdminUser.username}
-                      </span>
-                      <span className="hidden sm:block text-[10px] text-slate-500 dark:text-slate-400 truncate">
-                        {currentAdminUser.role || 'صاحب صلاحية'}
-                      </span>
-                    </div>
-                    <ChevronDown
-                      className={`w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 transition-transform duration-200 ${
-                        showPresencePopover ? 'rotate-180' : ''
-                      }`}
-                    />
-                  </button>
-
-                  {showPresencePopover && (
-                    <div className="absolute left-0 top-full mt-2 w-72 sm:w-80 max-w-[calc(100vw-1.5rem)] bg-white dark:bg-[#0B1221] border border-slate-200 dark:border-amber-500/30 rounded-2xl shadow-2xl p-3.5 z-50 text-right animate-fadeIn space-y-3">
-                      <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2.5">
-                        <div className="min-w-0">
-                          <h4 className="text-xs sm:text-sm font-black text-slate-900 dark:text-white truncate">
-                            {currentAdminUser.fullName || currentAdminUser.username}
-                          </h4>
-                          <span className="text-[10px] text-amber-700 dark:text-amber-400 font-bold block truncate">
-                            {currentAdminUser.role || 'صاحب صلاحية'}
-                          </span>
-                        </div>
-                        <span className="px-2 py-0.5 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 rounded-lg text-[10px] font-mono font-bold shrink-0">
-                          {activeAdmins.length} متصل
-                        </span>
-                      </div>
-
-                      <div className="space-y-1.5 max-h-44 overflow-y-auto">
-                        <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 block px-0.5">
-                          المتصلون الآن بالنظام
-                        </span>
-                        {activeAdmins.map((adm) => (
-                          <div
-                            key={adm.id}
-                            className="bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 p-2 rounded-xl flex items-center justify-between gap-2"
-                          >
-                            <div className="min-w-0">
-                              <strong className="text-xs font-bold text-slate-900 dark:text-white block truncate">
-                                {adm.name}
-                              </strong>
-                              <span className="text-[10px] text-amber-700 dark:text-amber-400 block truncate">
-                                {adm.role}
-                              </span>
-                            </div>
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 shrink-0">
-                              متصل
-                            </span>
-                          </div>
-                        ))}
-                        {activeAdmins.length === 0 && (
-                          <div className="text-center py-2.5 text-xs text-slate-500 dark:text-slate-400">
-                            لا يوجد مشرفون آخرون متصلون حالياً
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-col gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowPresencePopover(false);
-                            setCurrentView('admin');
-                          }}
-                          className="w-full h-9 px-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 hover:bg-amber-100 dark:hover:bg-amber-500/20 border border-amber-500/35 text-amber-800 dark:text-amber-300 text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer"
-                        >
-                          <Shield className="w-3.5 h-3.5" />
-                          <span>فتح لوحة التحكم</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowPresencePopover(false);
-                            setShowLogoutConfirmModal(true);
-                          }}
-                          className="w-full h-9 px-3 rounded-xl bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 dark:hover:bg-rose-500/20 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer"
-                        >
-                          <LogOut className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-                          <span>تسجيل الخروج</span>
-                        </button>
-                      </div>
-                    </div>
+            {/* ZONE 2 (Center): Clean Typography Links (Desktop lg+) */}
+            <nav
+              aria-label="التنقل الرئيسي"
+              className="hidden lg:flex items-center justify-center gap-6 xl:gap-8 min-w-0"
+            >
+              {desktopLinks.map((link) => (
+                <button
+                  key={link.id}
+                  type="button"
+                  onClick={link.onClick}
+                  className={`relative py-2 text-sm font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none focus-visible:text-[#B45309] dark:focus-visible:text-amber-400 ${
+                    link.isActive
+                      ? 'text-[#B45309] dark:text-amber-400'
+                      : 'text-slate-700 dark:text-slate-200 hover:text-[#B45309] dark:hover:text-amber-300'
+                  }`}
+                >
+                  <span>{link.label}</span>
+                  {link.isActive && (
+                    <span className="absolute bottom-0 inset-x-0 h-0.5 rounded-full bg-[#D97706] dark:bg-amber-400" />
                   )}
-                </div>
-              )}
+                </button>
+              ))}
+            </nav>
 
-              {/* Visitor Theme Switcher Button (Mobile & Tablet) */}
+            {/* ZONE 3 (RTL Visual Far Left / على اليسار): Theme/Share Controls + Campaign Logo */}
+            <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
               {onToggleTheme && (
                 <button
                   type="button"
                   onClick={onToggleTheme}
-                  className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-white dark:bg-[#10192D] hover:bg-amber-50 dark:hover:bg-[#16233E] text-[#D97706] dark:text-amber-400 transition-all border border-[#94A3B8] dark:border-slate-800 hover:border-amber-500 flex items-center justify-center cursor-pointer active:scale-95 shadow-2xs shrink-0"
+                  className="w-9 h-9 rounded-xl text-slate-600 dark:text-slate-300 hover:text-[#B45309] dark:hover:text-amber-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/80 transition-colors flex items-center justify-center cursor-pointer shrink-0"
                   title={theme === 'dark' ? 'التبديل إلى الوضع الفاتح' : 'التبديل إلى الوضع الداكن'}
                   aria-label={theme === 'dark' ? 'التبديل إلى الوضع الفاتح' : 'التبديل إلى الوضع الداكن'}
                 >
@@ -1183,64 +815,69 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </button>
               )}
 
-              {/* Share Portal QR Modal Button (Mobile & Tablet) */}
               <button
                 type="button"
                 onClick={handleShareSite}
-                className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-white dark:bg-[#10192D] hover:bg-amber-50 dark:hover:bg-[#16233E] text-[#D97706] dark:text-amber-400 transition-all border border-[#94A3B8] dark:border-slate-800 hover:border-amber-500 flex items-center justify-center cursor-pointer active:scale-95 shadow-2xs shrink-0"
-                title="مشاركة الموقع والباركود"
-                aria-label="مشاركة الموقع والباركود"
+                className="hidden sm:flex w-9 h-9 rounded-xl text-slate-600 dark:text-slate-300 hover:text-[#B45309] dark:hover:text-amber-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/80 transition-colors items-center justify-center cursor-pointer shrink-0"
+                title="مشاركة الموقع"
+                aria-label="مشاركة الموقع"
               >
                 <Share2 className="w-4 h-4" />
               </button>
 
+              {/* Campaign Brand Logo strictly on the Visual Left (على اليسار) */}
               <button
                 type="button"
-                onClick={() => setMobileMenuOpen(true)}
-                className="w-8 h-8 sm:w-auto sm:h-10 sm:px-3.5 rounded-xl bg-amber-50 dark:bg-gradient-to-l dark:from-amber-500/[0.18] dark:to-[#10192D] text-[#92400E] dark:text-amber-300 hover:bg-amber-100 dark:hover:text-white transition-all border border-amber-500 flex items-center justify-center gap-2 cursor-pointer active:scale-95 shadow-2xs shrink-0"
-                aria-label="فتح القائمة الرئيسية"
-                aria-expanded={mobileMenuOpen}
+                onClick={handleGoHome}
+                className="flex items-center gap-2 sm:gap-2.5 cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded-xl p-1 -ml-1 shrink-0"
+                aria-label="الصفحة الرئيسية - قافلة القائم"
               >
-                <Menu className="w-4 h-4 text-[#B45309] dark:text-amber-400" />
-                <span className="text-xs font-bold hidden sm:inline">القائمة</span>
+                <span className="text-sm sm:text-base font-black tracking-tight text-slate-900 dark:text-white group-hover:text-[#B45309] dark:group-hover:text-amber-300 transition-colors whitespace-nowrap">
+                  {brandName}
+                </span>
+                <div className="w-9 h-9 sm:w-10 sm:h-10 bg-white rounded-xl p-1 shadow-xs border border-slate-200 dark:border-amber-500/40 group-hover:border-amber-500 transition-colors overflow-hidden shrink-0 flex items-center justify-center">
+                  <img
+                    src="/assets/aistudio/Screenshot_20261107_174409_com_instagram_android_InstagramMainActivity_441b738d.png"
+                    alt="شعار قافلة القائم"
+                    className="w-full h-full object-contain"
+                  />
+                </div>
               </button>
             </div>
           </div>
         </div>
       </header>
 
-      {/* Mobile & Tablet Slide-Over Navigation Drawer + Dark Blurred Backdrop */}
+      {/* Mobile & Tablet Slide-Over Navigation Drawer */}
       <div
-        className={`xl:hidden fixed inset-0 z-[100] transition-all duration-300 ${
+        className={`lg:hidden fixed inset-0 z-[100] transition-all duration-300 ${
           mobileMenuOpen ? 'pointer-events-auto visible' : 'pointer-events-none invisible'
         }`}
         aria-hidden={!mobileMenuOpen}
       >
-        {/* Dark Translucent Backdrop */}
         <div
           onClick={() => setMobileMenuOpen(false)}
-          className={`fixed inset-0 bg-slate-950/80 backdrop-blur-sm transition-opacity duration-300 ${
+          className={`fixed inset-0 bg-slate-950/75 backdrop-blur-sm transition-opacity duration-300 ${
             mobileMenuOpen ? 'opacity-100' : 'opacity-0'
           }`}
         />
 
-        {/* Slide-Over RTL Drawer Panel */}
         <aside
-          aria-label="لوحة التنقل الرئيسية"
-          className={`fixed inset-y-0 right-0 w-full max-w-[365px] sm:max-w-[395px] bg-white dark:bg-[#0B1221] border-l border-slate-200 dark:border-amber-500/25 shadow-2xl flex flex-col justify-between text-right transition-transform duration-300 ease-out ${
+          aria-label="القائمة الرئيسية للجوال"
+          className={`fixed inset-y-0 right-0 w-full max-w-[360px] bg-white dark:bg-[#0B1221] border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col justify-between text-right transition-transform duration-300 ease-out ${
             mobileMenuOpen ? 'translate-x-0' : 'translate-x-full'
           }`}
         >
-          {/* 1. Redesigned Drawer Header: Logo, Brand Name, Subtitle, Theme, Share & Close */}
-          <div className="p-4 sm:p-5 bg-gradient-to-b from-slate-50 to-white dark:from-[#101A30] dark:to-[#0B1221] border-b border-slate-200 dark:border-slate-800/90 flex items-center justify-between gap-3 shrink-0">
+          {/* Drawer Header */}
+          <div className="p-4 bg-slate-50/80 dark:bg-[#0F172A] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
             <div
               onClick={() => {
-                setCurrentView('home');
+                handleGoHome();
                 setMobileMenuOpen(false);
               }}
               className="flex items-center gap-3 cursor-pointer min-w-0 flex-1"
             >
-              <div className="w-12 h-12 bg-white rounded-2xl p-1.5 shadow-sm dark:shadow-md flex items-center justify-center border border-amber-500/45 shrink-0">
+              <div className="w-10 h-10 bg-white rounded-xl p-1 shadow-xs flex items-center justify-center border border-amber-500/40 shrink-0">
                 <img
                   src="/assets/aistudio/Screenshot_20261107_174409_com_instagram_android_InstagramMainActivity_441b738d.png"
                   alt="شعار قافلة القائم"
@@ -1248,10 +885,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 />
               </div>
               <div className="min-w-0">
-                <h2 className="text-base font-black text-slate-900 dark:text-white leading-snug">
-                  {brandName}
-                </h2>
-                <p className="text-xs text-amber-700 dark:text-amber-400 font-semibold mt-0.5">
+                <h2 className="text-sm font-black text-slate-900 dark:text-white truncate">{brandName}</h2>
+                <p className="text-[11px] text-[#B45309] dark:text-amber-400 font-semibold truncate">
                   {brandSubtitle}
                 </p>
               </div>
@@ -1262,8 +897,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <button
                   type="button"
                   onClick={onToggleTheme}
-                  className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-[#111C33] hover:bg-amber-50 dark:hover:bg-[#172644] text-amber-600 dark:text-amber-400 border border-slate-200 dark:border-slate-800 hover:border-amber-500/40 flex items-center justify-center transition-all cursor-pointer active:scale-95"
-                  title={theme === 'dark' ? 'الوضع الفاتح' : 'الوضع الداكن'}
+                  className="w-9 h-9 rounded-xl bg-white dark:bg-slate-800 text-amber-600 dark:text-amber-400 border border-slate-200 dark:border-slate-700 flex items-center justify-center cursor-pointer"
                   aria-label={theme === 'dark' ? 'التبديل إلى الوضع الفاتح' : 'التبديل إلى الوضع الداكن'}
                 >
                   {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -1272,8 +906,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               <button
                 type="button"
                 onClick={handleShareSite}
-                className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-[#111C33] hover:bg-amber-50 dark:hover:bg-[#172644] text-amber-700 dark:text-amber-400 border border-slate-200 dark:border-slate-800 hover:border-amber-500/40 flex items-center justify-center transition-all cursor-pointer active:scale-95"
-                title="مشاركة الموقع"
+                className="w-9 h-9 rounded-xl bg-white dark:bg-slate-800 text-slate-700 dark:text-amber-400 border border-slate-200 dark:border-slate-700 flex items-center justify-center cursor-pointer"
                 aria-label="مشاركة الموقع"
               >
                 <Share2 className="w-4 h-4" />
@@ -1281,8 +914,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
-                className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-[#111C33] hover:bg-rose-50 dark:hover:bg-rose-950/60 text-slate-500 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-300 border border-slate-200 dark:border-slate-800 hover:border-rose-500/40 flex items-center justify-center transition-all cursor-pointer active:scale-95"
-                title="إغلاق القائمة"
+                className="w-9 h-9 rounded-xl bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 flex items-center justify-center cursor-pointer"
                 aria-label="إغلاق القائمة"
               >
                 <X className="w-5 h-5" />
@@ -1290,17 +922,8 @@ export const Navbar: React.FC<NavbarProps> = ({
             </div>
           </div>
 
-          {/* 2. Scrollable Main & Nested Navigation List */}
+          {/* Drawer Navigation List */}
           <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 space-y-2">
-            <div className="flex items-center justify-between px-1 pb-1">
-              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                أقسام الموقع والخدمات الإلكترونية
-              </span>
-              <span className="text-[10px] text-amber-700 dark:text-amber-400/80 font-semibold">
-                موسم 1448هـ
-              </span>
-            </div>
-
             {mainMenuItems.map((item) => {
               const Icon = item.icon;
               const hasSub = Boolean(item.subItems && item.subItems.length > 0);
@@ -1308,52 +931,39 @@ export const Navbar: React.FC<NavbarProps> = ({
 
               return (
                 <div key={item.id} className="space-y-1.5">
-                  {/* Main Menu Card */}
                   <div
-                    className={`w-full min-h-[62px] rounded-2xl border transition-all duration-200 flex items-center justify-between relative overflow-hidden ${
+                    className={`w-full rounded-2xl border transition-all flex items-center justify-between ${
                       item.isActive
-                        ? 'bg-amber-50 dark:bg-gradient-to-l dark:from-amber-500/[0.16] dark:via-[#131F38] dark:to-[#0E172A] border-amber-500/55 text-slate-900 dark:text-white shadow-sm dark:shadow-[0_0_20px_-6px_rgba(245,158,11,0.28)]'
-                        : isExpanded
-                        ? 'bg-slate-100 dark:bg-[#131F38] border-amber-500/40 text-slate-900 dark:text-white'
-                        : 'bg-slate-50 dark:bg-[#10192D] hover:bg-slate-100 dark:hover:bg-[#15223B] border-slate-200/90 dark:border-slate-800/90 text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white'
+                        ? 'bg-amber-50 dark:bg-amber-500/10 border-amber-500/50 text-slate-900 dark:text-white'
+                        : 'bg-slate-50 dark:bg-[#10192D] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200'
                     }`}
                   >
-                    {item.isActive && (
-                      <span className="absolute right-0 top-2.5 bottom-2.5 w-1 bg-gradient-to-b from-amber-400 via-amber-500 to-orange-500 rounded-l-full" />
-                    )}
-
                     <button
                       type="button"
                       onClick={() => {
                         item.onMainSelect();
                         setMobileMenuOpen(false);
                       }}
-                      className="flex-1 text-right py-3 pr-3.5 pl-2 flex items-center gap-3 min-w-0 cursor-pointer active:scale-[0.99] transition-transform focus-visible:outline-none"
+                      className="flex-1 text-right py-3 pr-3.5 pl-2 flex items-center gap-3 min-w-0 cursor-pointer"
                     >
                       <div
-                        className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border transition-colors ${
+                        className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
                           item.isActive
-                            ? 'bg-amber-500/15 dark:bg-amber-500/20 text-amber-700 dark:text-amber-400 border-amber-500/45 shadow-sm'
-                            : 'bg-white dark:bg-[#0B1221] text-amber-700 dark:text-amber-400/90 border-slate-200 dark:border-slate-800'
+                            ? 'bg-amber-500/15 text-[#B45309] dark:text-amber-400 border-amber-500/40'
+                            : 'bg-white dark:bg-[#0B1221] text-amber-700 dark:text-amber-400 border-slate-200 dark:border-slate-800'
                         }`}
                       >
-                        <Icon className="w-5 h-5" />
+                        <Icon className="w-4 h-4" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <span
-                          className={`text-sm font-bold block leading-snug ${
-                            item.isActive ? 'text-amber-800 dark:text-amber-300' : 'text-slate-900 dark:text-white'
-                          }`}
-                        >
-                          {item.label}
-                        </span>
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400 block mt-0.5 leading-relaxed">
+                        <span className="text-sm font-bold block leading-snug">{item.label}</span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 block mt-0.5 truncate">
                           {item.subtitle}
                         </span>
                       </div>
                     </button>
 
-                    {hasSub ? (
+                    {hasSub && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -1361,121 +971,105 @@ export const Navbar: React.FC<NavbarProps> = ({
                           setExpandedMobileMenuId((prev) => (prev === item.id ? null : item.id));
                         }}
                         aria-expanded={isExpanded}
-                        aria-label={isExpanded ? `إغلاق القائمة الفرعية لـ ${item.label}` : `فتح القائمة الفرعية لـ ${item.label}`}
-                        className="pl-3.5 pr-2 py-3 self-stretch flex items-center justify-center cursor-pointer focus-visible:outline-none"
+                        aria-label={`القائمة الفرعية لـ ${item.label}`}
+                        className="pl-3 pr-2 py-3 self-stretch flex items-center justify-center cursor-pointer"
                       >
-                        <span
-                          className={`w-8 h-8 rounded-xl flex items-center justify-center border transition-all duration-200 ${
-                            isExpanded
-                              ? 'bg-amber-500/15 dark:bg-amber-500/20 border-amber-500/50 text-amber-700 dark:text-amber-400'
-                              : 'bg-white dark:bg-[#0B1221]/90 border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-300'
+                        <ChevronDown
+                          className={`w-4 h-4 text-slate-500 transition-transform duration-200 ${
+                            isExpanded ? 'rotate-180 text-amber-600' : ''
                           }`}
-                        >
-                          <ChevronDown
-                            className={`w-4 h-4 transition-transform duration-200 ${
-                              isExpanded ? 'rotate-180' : ''
-                            }`}
-                          />
-                        </span>
+                        />
                       </button>
-                    ) : (
-                      item.isActive && (
-                        <span className="ml-3 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35 shrink-0">
-                          نشط
-                        </span>
-                      )
                     )}
                   </div>
 
-                  {/* Nested Accordion Sub-Menu Drawer */}
-                  {hasSub && (
-                    <div
-                      className={`grid transition-all duration-200 ease-out ${
-                        isExpanded
-                          ? 'grid-rows-[1fr] opacity-100'
-                          : 'grid-rows-[0fr] opacity-0 pointer-events-none'
-                      }`}
-                    >
-                      <div className="overflow-hidden">
-                        <div className="mr-4 pr-3 border-r-2 border-amber-500/35 pt-0.5 pb-1">
-                          <div className="bg-slate-50 dark:bg-[#070C18] border border-slate-200 dark:border-slate-800/90 rounded-2xl p-2 space-y-1.5 shadow-inner">
-                            {item.subItems?.map((sub) => {
-                              const SubIcon = sub.icon;
-                              return (
-                                <button
-                                  key={sub.id}
-                                  type="button"
-                                  onClick={() => {
-                                    sub.onSelect();
-                                    setMobileMenuOpen(false);
-                                  }}
-                                  className={`w-full min-h-[46px] text-right px-3 py-2 rounded-xl border transition-all duration-150 flex items-center justify-between gap-2.5 relative overflow-hidden group cursor-pointer active:scale-[0.98] ${
-                                    sub.isActive
-                                      ? 'bg-amber-50 dark:bg-gradient-to-l dark:from-amber-500/[0.16] dark:via-[#131F38] dark:to-[#0D1628] border-amber-500/50 text-amber-800 dark:text-amber-300 shadow-sm'
-                                      : 'bg-white dark:bg-[#0D1628] hover:bg-slate-100 dark:hover:bg-[#13203A] border-slate-200/80 dark:border-slate-800/80 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                                  }`}
-                                >
-                                  {sub.isActive && (
-                                    <span className="absolute right-0 top-2 bottom-2 w-1 bg-amber-500 dark:bg-amber-400 rounded-l-full" />
-                                  )}
-                                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                    <div
-                                      className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
-                                        sub.isActive
-                                          ? 'bg-amber-500 text-slate-950 border-amber-400'
-                                          : 'bg-slate-50 dark:bg-[#080D1A] text-amber-700 dark:text-amber-400/80 border-slate-200 dark:border-slate-800 group-hover:text-amber-600 dark:group-hover:text-amber-300'
-                                      }`}
-                                    >
-                                      <SubIcon className="w-3.5 h-3.5" />
-                                    </div>
-                                    <div className="min-w-0 flex-1">
-                                      <span className="text-xs font-bold block leading-snug">
-                                        {sub.label}
-                                      </span>
-                                      {sub.subtitle && (
-                                        <span className="text-[10px] text-slate-500 dark:text-slate-400 block mt-0.5 leading-normal">
-                                          {sub.subtitle}
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      </div>
+                  {hasSub && isExpanded && (
+                    <div className="mr-4 pr-3 border-r-2 border-amber-500/35 space-y-1 py-1">
+                      {item.subItems?.map((sub) => {
+                        const SubIcon = sub.icon;
+                        return (
+                          <button
+                            key={sub.id}
+                            type="button"
+                            onClick={() => {
+                              sub.onSelect();
+                              setMobileMenuOpen(false);
+                            }}
+                            className={`w-full text-right px-3 py-2 rounded-xl border text-xs font-bold flex items-center gap-2.5 cursor-pointer transition-colors ${
+                              sub.isActive
+                                ? 'bg-amber-50 dark:bg-amber-500/15 border-amber-500/45 text-[#92400E] dark:text-amber-300'
+                                : 'bg-white dark:bg-[#0D1628] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            <SubIcon className="w-3.5 h-3.5 text-[#D97706] dark:text-amber-400 shrink-0" />
+                            <span className="truncate">{sub.label}</span>
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
               );
             })}
+
+            {activeSocialLinks.length > 0 && (
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 block mb-2">
+                  حسابات التواصل الاجتماعي
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {activeSocialLinks.map((item) => (
+                    <a
+                      key={item.key}
+                      href={item.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={item.tooltip}
+                      aria-label={item.tooltip}
+                      className="w-9 h-9 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[#B45309] dark:text-amber-400 hover:bg-amber-500 hover:text-white flex items-center justify-center transition-colors"
+                    >
+                      <SocialPlatformIcon platform={item.key} className="w-4 h-4" />
+                    </a>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* 3. Clean Compact Utility Footer at Bottom of Navigation Drawer (No Duplicate Supervisor Badge) */}
-          <div className="bg-slate-50 dark:bg-[#080D1A] border-t border-slate-200 dark:border-slate-800/90 p-3.5 shrink-0">
+          {/* Drawer Footer */}
+          <div className="bg-slate-50 dark:bg-[#080D1A] border-t border-slate-200 dark:border-slate-800 p-3.5 shrink-0 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <a
                 href={`tel:${campaignSettings.phone}`}
-                className="flex-1 min-w-[140px] h-10 px-3 rounded-xl bg-white dark:bg-[#10192D] hover:bg-amber-50 dark:hover:bg-[#16233E] border border-slate-200 dark:border-slate-800 text-amber-700 dark:text-amber-400 text-xs font-bold flex items-center justify-center gap-2 transition"
+                className="flex-1 min-w-[130px] h-10 px-3 rounded-xl bg-white dark:bg-[#10192D] border border-slate-200 dark:border-slate-800 text-[#B45309] dark:text-amber-400 text-xs font-bold flex items-center justify-center gap-2"
               >
                 <Phone className="w-3.5 h-3.5" />
                 <span dir="ltr">{campaignSettings.phone}</span>
               </a>
-
               <PWAInstallButton />
-
-              {!adminLoggedIn && (
+              {adminLoggedIn ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setShowLogoutConfirmModal(true);
+                  }}
+                  className="h-10 px-3 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>خروج</span>
+                </button>
+              ) : (
                 <button
                   type="button"
                   onClick={() => {
                     setCurrentView('admin');
                     setMobileMenuOpen(false);
                   }}
-                  className="h-10 px-3.5 rounded-xl bg-white dark:bg-[#10192D] hover:bg-amber-50 dark:hover:bg-[#16233E] border border-slate-200 dark:border-slate-800 hover:border-amber-500/40 text-slate-700 dark:text-slate-300 hover:text-amber-700 dark:hover:text-amber-300 text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer"
+                  className="h-10 px-3 rounded-xl bg-white dark:bg-[#10192D] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                  <span>دخول الإدارة</span>
+                  <span>الإدارة</span>
                 </button>
               )}
             </div>
@@ -1483,7 +1077,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         </aside>
       </div>
 
-      {/* Elegant Logout Confirmation Modal */}
+      {/* Logout Confirmation Modal */}
       {showLogoutConfirmModal && adminLoggedIn && (
         <div
           className="fixed inset-0 z-[120] flex items-center justify-center p-4"
@@ -1496,10 +1090,10 @@ export const Navbar: React.FC<NavbarProps> = ({
             className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm transition-opacity animate-fadeIn"
           />
 
-          <div className="relative w-full max-w-md bg-white dark:bg-gradient-to-b dark:from-[#111C33] dark:to-[#0B1221] border border-slate-200 dark:border-amber-500/30 rounded-3xl p-6 shadow-2xl text-right space-y-5 z-10 animate-fadeIn">
+          <div className="relative w-full max-w-md bg-white dark:bg-[#0B1221] border border-slate-200 dark:border-amber-500/30 rounded-3xl p-6 shadow-2xl text-right space-y-5 z-10 animate-fadeIn">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3.5">
-                <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-500/35 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0 shadow-inner">
+                <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-500/35 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
                   <LogOut className="w-6 h-6" />
                 </div>
                 <div>
@@ -1516,14 +1110,14 @@ export const Navbar: React.FC<NavbarProps> = ({
                 type="button"
                 disabled={isLoggingOut}
                 onClick={() => setShowLogoutConfirmModal(false)}
-                className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-[#0B1221] hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-800 flex items-center justify-center transition-colors cursor-pointer"
+                className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 flex items-center justify-center cursor-pointer"
                 aria-label="إغلاق نافذة التأكيد"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="bg-slate-50 dark:bg-[#080D1A]/90 border border-slate-200 dark:border-slate-800/90 rounded-2xl p-4">
+            <div className="bg-slate-50 dark:bg-[#080D1A]/90 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
               <p className="text-sm text-slate-700 dark:text-slate-200 font-medium leading-relaxed">
                 هل أنت متأكد أنك تريد تسجيل الخروج من حسابك؟
               </p>
@@ -1540,7 +1134,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 type="button"
                 disabled={isLoggingOut}
                 onClick={() => setShowLogoutConfirmModal(false)}
-                className="w-full sm:flex-1 h-11 px-4 rounded-xl bg-slate-100 dark:bg-[#131F38] hover:bg-slate-200 dark:hover:bg-[#192847] text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700/80 hover:border-amber-500/40 text-xs sm:text-sm font-bold transition-all duration-200 flex items-center justify-center cursor-pointer active:scale-[0.98]"
+                className="w-full sm:flex-1 h-11 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs sm:text-sm font-bold cursor-pointer"
               >
                 البقاء في الحساب
               </button>
@@ -1549,7 +1143,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 type="button"
                 disabled={isLoggingOut}
                 onClick={handleConfirmLogout}
-                className="w-full sm:flex-1 h-11 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white border border-rose-400/40 shadow-lg shadow-rose-950/30 text-xs sm:text-sm font-bold transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer active:scale-[0.98] disabled:opacity-60"
+                className="w-full sm:flex-1 h-11 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
               >
                 <LogOut className="w-4 h-4" />
                 <span>{isLoggingOut ? 'جاري تسجيل الخروج...' : 'نعم، تسجيل الخروج'}</span>
@@ -1558,7 +1152,8 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
         </div>
       )}
-      {/* Interactive Share & Promotional QR Code Modal */}
+
+      {/* Share Portal QR Code Modal */}
       <SharePortalModal
         isOpen={showShareModal}
         onClose={() => setShowShareModal(false)}
