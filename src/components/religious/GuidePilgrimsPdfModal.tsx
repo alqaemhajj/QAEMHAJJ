@@ -1,8 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Printer, X, Download, FileText, FileSpreadsheet, CheckCircle2, AlertCircle } from 'lucide-react';
-import { toPng } from 'html-to-image';
-import { jsPDF } from 'jspdf';
 import { ReligiousGuide } from '../../types/religiousGuidance';
 import {
   GuideRealStats,
@@ -62,6 +60,10 @@ export const GuidePilgrimsPdfModal: React.FC<GuidePilgrimsPdfModalProps> = ({
 
     try {
       const element = reportRef.current;
+      const [{ toPng }, { jsPDF }] = await Promise.all([
+        import('html-to-image'),
+        import('jspdf'),
+      ]);
       const dataUrl = await toPng(element, {
         quality: 1,
         pixelRatio: 2,

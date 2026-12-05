@@ -49,6 +49,11 @@ export function createDefaultCrmConfig(updatedBy = 'النظام'): CrmSettingsC
 export function isSafeAttachmentUrl(url: string): boolean {
   const trimmed = String(url || '').trim();
   if (!trimmed || trimmed.length > 2048) return false;
+  if (/[\x00-\x1f\x7f\s]/.test(trimmed)) return false;
+  // Allow authenticated internal CRM media references without path traversal
+  if (trimmed.startsWith('/api/media/') && !trimmed.includes('..')) {
+    return true;
+  }
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === 'https:';
@@ -127,6 +132,19 @@ export function evaluateTicketSla(
   const nowMs = now.getTime();
   const elapsedHours = Number.isNaN(createdMs) ? 0 : Math.max(0, (nowMs - createdMs) / (1000 * 60 * 60));
 
+  // If management explicitly disabled SLA in config, do NOT enforce SLA
+  if (config && config.slaEnabled === false) {
+    return {
+      hasApprovedSla: false,
+      responseTargetHours: null,
+      resolutionTargetHours: null,
+      responseBreached: false,
+      resolutionBreached: false,
+      isOverdue: false,
+      elapsedHours,
+    };
+  }
+
   const liveRule = resolveApprovedSlaRule(config, ticket.categoryId, ticket.priority);
   const hasApprovedSla = Boolean(
     (ticket.slaPolicyApproved && ticket.slaResponseTargetHours && ticket.slaResolutionTargetHours) ||
@@ -157,7 +175,7 @@ export function evaluateTicketSla(
     ? Math.max(0, (firstResponseMs - createdMs) / (1000 * 60 * 60))
     : elapsedHours;
 
-  const resolvedMs = ticket.resolvedAt ? Date.parse(ticket.resolvedAt) : NaN;
+  const resolvedMs = isTerminal && ticket.resolvedAt ? Date.parse(ticket.resolvedAt) : NaN;
   const resolutionElapsed = !Number.isNaN(resolvedMs) && !Number.isNaN(createdMs)
     ? Math.max(0, (resolvedMs - createdMs) / (1000 * 60 * 60))
     : elapsedHours;
@@ -276,9 +294,12 @@ export function buildNewCrmTicket(params: {
     attachments: safeAttachments,
     messages: [initialMessage],
     transferHistory: [],
+    editHistory: [],
     slaResponseTargetHours: slaRule ? slaRule.responseTargetHours : null,
     slaResolutionTargetHours: slaRule ? slaRule.resolutionTargetHours : null,
     slaPolicyApproved: Boolean(slaRule),
+    reopenCount: 0,
+    version: 1,
     createdByType: params.createdByType,
     createdByName: params.createdByName,
     createdAt: nowIso,
@@ -294,21 +315,26 @@ export function appendMessageToTicket(
   message: Omit<CrmTicketMessage, 'id' | 'createdAt'>,
   now: Date = new Date()
 ): CrmTicket {
+  const trimmedBody = String(message.body || '').trim();
+  if (!trimmedBody) {
+    throw new Error('لا يمكن إرسال رد فارغ.');
+  }
   const nowIso = now.toISOString();
   const safeAttachments = (message.attachments || []).filter((a) => isSafeAttachmentUrl(a.url));
   const nextMessage: CrmTicketMessage = {
     ...message,
     id: `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-    body: message.body.trim().slice(0, 3000),
+    body: trimmedBody.slice(0, 3000),
     attachments: safeAttachments.length > 0 ? safeAttachments : undefined,
+    isInternalNote: message.senderType === 'pilgrim' ? false : Boolean(message.isInternalNote),
     createdAt: nowIso,
   };
 
   const isFirstPublicStaffReply =
-    message.senderType === 'staff' && !message.isInternalNote && !ticket.firstResponseAt;
+    message.senderType === 'staff' && !nextMessage.isInternalNote && !ticket.firstResponseAt;
 
   let nextStatus: CrmTicketStatus = ticket.status;
-  if (message.senderType === 'staff' && !message.isInternalNote && ticket.status === 'جديد') {
+  if (message.senderType === 'staff' && !nextMessage.isInternalNote && ticket.status === 'جديد') {
     nextStatus = 'قيد المعالجة';
   } else if (message.senderType === 'pilgrim' && ticket.status === 'بانتظار معلومات من الحاج') {
     nextStatus = 'قيد المعالجة';
@@ -320,12 +346,13 @@ export function appendMessageToTicket(
     firstResponseAt: isFirstPublicStaffReply ? nowIso : ticket.firstResponseAt,
     attachments: [...(ticket.attachments || []), ...safeAttachments],
     messages: [...(ticket.messages || []), nextMessage],
+    version: (ticket.version || 1) + 1,
     updatedAt: nowIso,
   };
 }
 
 /**
- * Department transfer builder: records actor, reason, timestamp, and appends system trace to thread.
+ * Department transfer builder: requires non-empty reason, records actor, timestamp, and appends system trace.
  */
 export function transferTicketToDepartment(
   ticket: CrmTicket,
@@ -338,20 +365,27 @@ export function transferTicketToDepartment(
     now?: Date;
   }
 ): CrmTicket {
+  const cleanReason = String(params.reason || '').trim();
+  if (!cleanReason) {
+    throw new Error('يجب إدخال سبب التحويل قبل تحويل الطلب إلى قسم آخر.');
+  }
+  if (!CRM_DEPARTMENTS_LIST.includes(params.toDepartment)) {
+    throw new Error('القسم المستهدف للتحويل غير معتمد.');
+  }
   const nowIso = (params.now || new Date()).toISOString();
   const transferRecord: CrmTransferRecord = {
-    id: `tr_${Date.now().toString(36)}`,
+    id: `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
     fromDepartment: ticket.department,
     toDepartment: params.toDepartment,
     fromAssignee: ticket.assignedToName,
     toAssignee: params.toAssigneeName,
     transferredBy: params.transferredBy,
-    reason: params.reason.trim().slice(0, 800),
+    reason: cleanReason.slice(0, 800),
     transferredAt: nowIso,
   };
 
   const systemMsg: CrmTicketMessage = {
-    id: `msg_tr_${Date.now().toString(36)}`,
+    id: `msg_tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
     senderType: 'system',
     senderName: params.transferredBy,
     senderRole: 'تحويل إداري',
@@ -370,8 +404,279 @@ export function transferTicketToDepartment(
     status: 'محول إلى قسم آخر',
     transferHistory: [...(ticket.transferHistory || []), transferRecord],
     messages: [...(ticket.messages || []), systemMsg],
+    version: (ticket.version || 1) + 1,
     updatedAt: nowIso,
   };
+}
+
+/**
+ * Controlled ticket update & lifecycle transition (including closing & reopening with full audit).
+ */
+export function applyTicketStatusAndMetaUpdate(
+  ticket: CrmTicket,
+  patch: {
+    status?: CrmTicketStatus;
+    priority?: CrmTicketPriority;
+    subject?: string;
+    description?: string;
+    categoryId?: string;
+    categoryName?: string;
+    assignedToId?: string;
+    assignedToName?: string;
+    attachments?: CrmTicketAttachment[];
+    reopenReason?: string;
+  },
+  actorName: string,
+  now: Date = new Date()
+): { updated: CrmTicket; statusChanged: boolean; wasReopened: boolean; editedFields: string[] } {
+  const nowIso = now.toISOString();
+  const validStatuses: readonly CrmTicketStatus[] = [
+    'جديد',
+    'تم الاستلام',
+    'قيد المعالجة',
+    'بانتظار معلومات من الحاج',
+    'محول إلى قسم آخر',
+    'تم الحل',
+    'مغلق',
+  ];
+  const validPriorities: readonly CrmTicketPriority[] = ['عاجل', 'مرتفع', 'متوسط', 'منخفض'];
+
+  if (patch.status && !validStatuses.includes(patch.status)) {
+    throw new Error('حالة الطلب المحددة غير صالحة.');
+  }
+  if (patch.priority && !validPriorities.includes(patch.priority)) {
+    throw new Error('أولوية الطلب المحددة غير صالحة.');
+  }
+
+  const nextStatus = patch.status || ticket.status;
+  const statusChanged = nextStatus !== ticket.status;
+  const wasTerminal = ticket.status === 'تم الحل' || ticket.status === 'مغلق';
+  const isNowTerminal = nextStatus === 'تم الحل' || nextStatus === 'مغلق';
+  const wasReopened = wasTerminal && !isNowTerminal;
+
+  const extraMessages: CrmTicketMessage[] = [];
+  const nextEditHistory = [...(ticket.editHistory || [])];
+  const editedFields: string[] = [];
+
+  if (patch.subject !== undefined) {
+    const cleanSub = patch.subject.trim().slice(0, 240);
+    if (cleanSub && cleanSub !== ticket.subject) {
+      editedFields.push('موضوع الطلب');
+      nextEditHistory.push({
+        id: `ed_${Date.now().toString(36)}_sub`,
+        editedBy: actorName,
+        editedAt: nowIso,
+        field: 'موضوع الطلب',
+        previousValue: ticket.subject,
+        newValue: cleanSub,
+      });
+    }
+  }
+  if (patch.categoryName !== undefined && patch.categoryName.trim() && patch.categoryName !== ticket.categoryName) {
+    editedFields.push('التصنيف');
+    nextEditHistory.push({
+      id: `ed_${Date.now().toString(36)}_cat`,
+      editedBy: actorName,
+      editedAt: nowIso,
+      field: 'التصنيف',
+      previousValue: ticket.categoryName,
+      newValue: patch.categoryName.trim(),
+    });
+  }
+  if (patch.priority !== undefined && patch.priority !== ticket.priority) {
+    editedFields.push('الأولوية');
+    nextEditHistory.push({
+      id: `ed_${Date.now().toString(36)}_pri`,
+      editedBy: actorName,
+      editedAt: nowIso,
+      field: 'الأولوية',
+      previousValue: ticket.priority,
+      newValue: patch.priority,
+    });
+  }
+
+  if (statusChanged) {
+    extraMessages.push({
+      id: `msg_st_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      senderType: 'system',
+      senderName: actorName,
+      senderRole: wasReopened ? 'إعادة فتح الطلب' : 'تحديث الحالة',
+      body: wasReopened
+        ? `تم إعادة فتح الطلب من «${ticket.status}» إلى «${nextStatus}»${
+            patch.reopenReason?.trim() ? ` — السبب: ${patch.reopenReason.trim()}` : ''
+          }.`
+        : `تم تحديث حالة الطلب من «${ticket.status}» إلى «${nextStatus}».`,
+      isInternalNote: false,
+      createdAt: nowIso,
+    });
+  }
+
+  const safeAttachments = patch.attachments
+    ? patch.attachments.filter((a) => isSafeAttachmentUrl(a.url))
+    : ticket.attachments || [];
+
+  const updated: CrmTicket = {
+    ...ticket,
+    subject: patch.subject?.trim() ? patch.subject.trim().slice(0, 240) : ticket.subject,
+    description: patch.description?.trim() ? patch.description.trim().slice(0, 4000) : ticket.description,
+    categoryId: patch.categoryId ?? ticket.categoryId,
+    categoryName: patch.categoryName?.trim() || ticket.categoryName,
+    priority: patch.priority ?? ticket.priority,
+    assignedToId: patch.assignedToId !== undefined ? patch.assignedToId : ticket.assignedToId,
+    assignedToName: patch.assignedToName !== undefined ? patch.assignedToName : ticket.assignedToName,
+    attachments: safeAttachments,
+    status: nextStatus,
+    // Reopening explicitly clears stale resolvedAt / closedAt so SLA & resolution metrics remain accurate
+    resolvedAt: wasReopened
+      ? undefined
+      : nextStatus === 'تم الحل' || nextStatus === 'مغلق'
+      ? ticket.resolvedAt || nowIso
+      : ticket.resolvedAt,
+    closedAt: wasReopened
+      ? undefined
+      : nextStatus === 'مغلق'
+      ? ticket.closedAt || nowIso
+      : ticket.closedAt,
+    reopenedAt: wasReopened ? nowIso : ticket.reopenedAt,
+    reopenCount: wasReopened ? (ticket.reopenCount || 0) + 1 : ticket.reopenCount || 0,
+    editHistory: nextEditHistory,
+    messages: [...(ticket.messages || []), ...extraMessages],
+    version: (ticket.version || 1) + 1,
+    updatedAt: nowIso,
+  };
+
+  return { updated, statusChanged, wasReopened, editedFields };
+}
+
+/**
+ * Verifies strict ownership of a CRM ticket by a specific pilgrim.
+ */
+export function matchesPilgrimOwner(
+  ticket: CrmTicket,
+  pilgrim: Pick<Pilgrim, 'id' | 'nationalId'>
+): boolean {
+  const targetNat = String(pilgrim.nationalId || '').trim();
+  const targetId = String(pilgrim.id || '').trim();
+  const ticketNat = String(ticket.pilgrimNationalId || '').trim();
+  const ticketId = String(ticket.pilgrimId || '').trim();
+
+  if (!targetNat && !targetId) return false;
+  // If ticket carries both ID and National ID, ensure there is no cross-pilgrim mismatch
+  if (ticketId && targetId && ticketNat && targetNat) {
+    return ticketId === targetId && ticketNat === targetNat;
+  }
+  if (ticketId && targetId) return ticketId === targetId;
+  if (ticketNat && targetNat) return ticketNat === targetNat;
+  return false;
+}
+
+/**
+ * Strips all staff-only / internal fields from a ticket before returning it to a pilgrim.
+ */
+export function sanitizeTicketForPilgrim(ticket: CrmTicket): CrmTicket {
+  const { editHistory: _hiddenEdits, assignedToId: _hiddenAssigneeId, ...rest } = ticket;
+  return {
+    ...rest,
+    messages: (ticket.messages || [])
+      .filter((m) => !m.isInternalNote)
+      .map((m) => ({
+        ...m,
+        isInternalNote: false,
+      })),
+  };
+}
+
+/**
+ * Strict owner-verified rating application for a resolved/closed CRM ticket.
+ */
+export function applyPilgrimRatingToTicket(
+  ticket: CrmTicket,
+  pilgrim: Pick<Pilgrim, 'id' | 'nationalId'>,
+  rating: number,
+  comment?: string,
+  now: Date = new Date()
+): CrmTicket {
+  if (!matchesPilgrimOwner(ticket, pilgrim)) {
+    throw new Error('غير مصرح بتقييم طلب لا يعود إلى ملفك الشخصي.');
+  }
+  if (ticket.status !== 'تم الحل' && ticket.status !== 'مغلق') {
+    throw new Error('يتاح تقييم الخدمة فقط بعد حل الطلب أو إغلاقه.');
+  }
+  if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
+    throw new Error('قيمة التقييم يجب أن تكون بين 1 و 5 نجوم.');
+  }
+  const cleanRating = Math.min(5, Math.max(1, Math.round(rating)));
+  const nowIso = now.toISOString();
+  return {
+    ...ticket,
+    serviceRating: cleanRating,
+    serviceRatingComment: comment ? comment.trim().slice(0, 600) : ticket.serviceRatingComment,
+    ratedAt: nowIso,
+    version: (ticket.version || 1) + 1,
+    updatedAt: nowIso,
+  };
+}
+
+export type CrmStaffAction =
+  | 'view'
+  | 'create'
+  | 'edit'
+  | 'reply'
+  | 'internal_note'
+  | 'transfer'
+  | 'close_reopen'
+  | 'export'
+  | 'config_sla_categories'
+  | 'delete';
+
+/**
+ * Unified RBAC evaluator for Phase 4 (CRM) across all 5 official roles.
+ */
+export function evaluateCrmRolePermission(
+  role: string | undefined,
+  action: CrmStaffAction,
+  ticketDepartment?: CrmDepartment
+): boolean {
+  const cleanRole = String(role || '').trim();
+  if (!cleanRole) return false;
+  if (cleanRole === 'الإدارة العامة' || cleanRole === 'مدير عام (Master Admin)') {
+    return true;
+  }
+  if (action === 'config_sla_categories' || action === 'delete') {
+    return false;
+  }
+  if (cleanRole === 'الإشراف المكتبي' || cleanRole === 'مشرف إداري') {
+    return true; // Full operational CRM workflow except SLA/category governance & deletion
+  }
+  if (cleanRole === 'الإشراف المالي' || cleanRole === 'محاسب القافلة') {
+    if (action === 'view' || action === 'reply' || action === 'internal_note' || action === 'transfer') {
+      return true;
+    }
+    if (action === 'close_reopen' || action === 'edit') {
+      return !ticketDepartment || ticketDepartment === 'الإشراف المالي' || ticketDepartment === 'مركز خدمة الحجاج';
+    }
+    if (action === 'export') return true;
+    return false;
+  }
+  if (cleanRole === 'الإشراف الثقافي') {
+    if (action === 'view' || action === 'reply' || action === 'internal_note' || action === 'transfer') {
+      return true;
+    }
+    if (action === 'close_reopen') {
+      return ticketDepartment === 'الإشراف الثقافي';
+    }
+    return false;
+  }
+  if (cleanRole === 'الإشراف الديني' || cleanRole === 'مشرف إرشاد وديني') {
+    if (action === 'view' || action === 'reply' || action === 'internal_note' || action === 'transfer') {
+      return true;
+    }
+    if (action === 'close_reopen') {
+      return ticketDepartment === 'الإشراف الديني';
+    }
+    return false;
+  }
+  return false;
 }
 
 /**
@@ -387,15 +692,8 @@ export function filterTicketsForPilgrim(
   if (!targetNat && !targetId) return [];
 
   return tickets
-    .filter((t) => {
-      const matchNat = targetNat && String(t.pilgrimNationalId || '').trim() === targetNat;
-      const matchId = targetId && String(t.pilgrimId || '').trim() === targetId;
-      return Boolean(matchNat || matchId);
-    })
-    .map((t) => ({
-      ...t,
-      messages: (t.messages || []).filter((m) => !m.isInternalNote),
-    }))
+    .filter((t) => matchesPilgrimOwner(t, pilgrim))
+    .map((t) => sanitizeTicketForPilgrim(t))
     .sort((a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt));
 }
 

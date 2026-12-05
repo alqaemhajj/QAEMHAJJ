@@ -31,7 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import { Pilgrim, HajjPackage, Announcement, PilgrimFeedback } from '../types';
-import { getDocuments, getSeasonPilgrims } from '../lib/db';
+import { fetchAdminPilgrimsApi } from '../lib/adminApiClient';
 import { isPilgrimInSeason } from '../utils/pilgrimStats';
 
 interface AdminAnalyticsDashboardProps {
@@ -111,7 +111,7 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
 
     const verifyInitialData = async () => {
       try {
-        const fetched = await getSeasonPilgrims<Pilgrim>('1448');
+        const fetched = await fetchAdminPilgrimsApi('1448');
         if (!isMounted) return;
         const activeFetched = fetched.filter(
           (p) => p.status !== 'معتذر' && p.status !== 'مرفوض' && p.status !== 'محذوف' && !p.isDeleted
@@ -194,7 +194,7 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
       if (onRefreshData) {
         await onRefreshData();
       } else {
-        const fetched = await getSeasonPilgrims<Pilgrim>('1448');
+        const fetched = await fetchAdminPilgrimsApi('1448');
         const activeFetched = fetched.filter(
           (p) => p.status !== 'معتذر' && p.status !== 'مرفوض' && p.status !== 'محذوف' && !p.isDeleted
         );

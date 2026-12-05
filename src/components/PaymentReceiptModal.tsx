@@ -4,8 +4,6 @@ import {
   Download, Printer, X, CheckCircle2, FileCheck, 
   Share2, Plus, Clock, Landmark, User, Award, Check
 } from 'lucide-react';
-import { toPng, toJpeg } from 'html-to-image';
-import jsPDF from 'jspdf';
 import { numberToArabicWords } from '../lib/tafqeet';
 
 interface PaymentReceiptModalProps {
@@ -138,6 +136,10 @@ export const PaymentReceiptModal: React.FC<PaymentReceiptModalProps> = ({
 
     try {
       const element = receiptRef.current;
+      const [{ toPng }, { default: jsPDF }] = await Promise.all([
+        import('html-to-image'),
+        import('jspdf'),
+      ]);
 
       // Capture at high-res with unwarped dimensions
       const dataUrl = await toPng(element, {
@@ -177,11 +179,14 @@ export const PaymentReceiptModal: React.FC<PaymentReceiptModalProps> = ({
 
       pdf.addImage(dataUrl, 'PNG', xOffset, yOffset, finalWidth, finalHeight);
       pdf.save(`سند_قبض_قافلة_القائم_${pilgrim.firstName}_${pilgrim.lastName}_${receiptNumber}.pdf`);
-    } catch (err) {
-      console.error('Failed to generate PDF with toPng:', err);
+    } catch {
       try {
         const element = receiptRef.current;
         if (!element) return;
+        const [{ toJpeg }, { default: jsPDF }] = await Promise.all([
+          import('html-to-image'),
+          import('jspdf'),
+        ]);
         const dataUrl = await toJpeg(element, {
           quality: 0.95,
           backgroundColor: '#ffffff',

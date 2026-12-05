@@ -1597,6 +1597,7 @@ export const OperationsWorkspace: React.FC<OperationsWorkspaceProps> = ({
           buses={buses}
           hotels={hotels}
           actorName={actorName}
+          canManageOperations={canManageOperations}
           onPilgrimPatched={onPilgrimPatched}
         />
       )}

@@ -31,7 +31,6 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import ExcelJS from 'exceljs';
 import type { AdminUser, Pilgrim } from '../../types';
 import type {
   CrmCategoryConfig,
@@ -51,6 +50,7 @@ import {
   buildNewCrmTicket,
   computeCrmMetrics,
   createDefaultCrmConfig,
+  evaluateCrmRolePermission,
   evaluateTicketSla,
   isSafeAttachmentUrl,
   resolveLinkedPilgrim,
@@ -145,6 +145,9 @@ export const PilgrimServiceCenterView: React.FC<PilgrimServiceCenterViewProps> =
   const [savingSettings, setSavingSettings] = useState(false);
 
   const actorName = currentAdminUser.fullName || currentAdminUser.username;
+  const canConfigCrm = evaluateCrmRolePermission(currentAdminUser.role, 'config_sla_categories');
+  const canCreateTicket = evaluateCrmRolePermission(currentAdminUser.role, 'create');
+  const canExportCrm = evaluateCrmRolePermission(currentAdminUser.role, 'export');
   const activeStaff = useMemo(
     () => adminUsers.filter((u) => u.status !== 'suspended'),
     [adminUsers]
@@ -349,6 +352,10 @@ export const PilgrimServiceCenterView: React.FC<PilgrimServiceCenterViewProps> =
 
   const handleStatusChange = async (nextStatus: CrmTicketStatus) => {
     if (!selectedTicket || nextStatus === selectedTicket.status) return;
+    if (!evaluateCrmRolePermission(currentAdminUser.role, 'close_reopen', selectedTicket.department)) {
+      flash('error', 'لا تملك صلاحية تغيير حالة أو إغلاق/إعادة فتح طلبات هذا القسم.');
+      return;
+    }
     try {
       await updateCrmTicketStatusAndMeta(selectedTicket, { status: nextStatus }, actorName);
       flash('success', `تم تحديث حالة الطلب #${selectedTicket.ticketNumber} إلى «${nextStatus}».`);
@@ -401,6 +408,10 @@ export const PilgrimServiceCenterView: React.FC<PilgrimServiceCenterViewProps> =
   };
 
   const handleSaveSettings = async (nextConfig: CrmSettingsConfig, successMsg: string) => {
+    if (!canConfigCrm) {
+      flash('error', 'تعديل التصنيفات واعتماد سياسات مستوى الخدمة (SLA) محصور بالإدارة العامة فقط.');
+      return;
+    }
     setSavingSettings(true);
     try {
       const saved = await saveCrmConfig(nextConfig, actorName);
@@ -454,7 +465,13 @@ export const PilgrimServiceCenterView: React.FC<PilgrimServiceCenterViewProps> =
   };
 
   const handleExportCrmExcel = async () => {
-    const wb = new ExcelJS.Workbook();
+    if (!canExportCrm) {
+      flash('error', 'لا تملك صلاحية تصدير تقارير مركز خدمة الحجاج.');
+      return;
+    }
+    const ExcelJSMod = await import('exceljs');
+    const ExcelJSRuntime = (ExcelJSMod as any).default || ExcelJSMod;
+    const wb = new ExcelJSRuntime.Workbook();
     const sheet = wb.addWorksheet('تقرير مركز خدمة الحجاج', { views: [{ rightToLeft: true }] });
     sheet.columns = [
       { header: 'رقم الطلب', key: 'ticketNumber', width: 18 },
@@ -553,27 +570,31 @@ export const PilgrimServiceCenterView: React.FC<PilgrimServiceCenterViewProps> =
             >
               التقارير والأداء
             </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('settings')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition cursor-pointer ${
-                subTab === 'settings'
-                  ? 'bg-[#0B1221] dark:bg-amber-500 text-white dark:text-slate-950'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              التصنيفات و SLA
-            </button>
+            {canConfigCrm && (
+              <button
+                type="button"
+                onClick={() => setSubTab('settings')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition cursor-pointer ${
+                  subTab === 'settings'
+                    ? 'bg-[#0B1221] dark:bg-amber-500 text-white dark:text-slate-950'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                التصنيفات و SLA
+              </button>
+            )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowNewTicketModal(true)}
-            className="px-4 py-2 rounded-xl bg-[#D97706] hover:bg-[#B45309] dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-slate-950 text-xs font-black flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition"
-          >
-            <Plus className="w-4 h-4" />
-            <span>إنشاء طلب جديد</span>
-          </button>
+          {canCreateTicket && (
+            <button
+              type="button"
+              onClick={() => setShowNewTicketModal(true)}
+              className="px-4 py-2 rounded-xl bg-[#D97706] hover:bg-[#B45309] dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-slate-950 text-xs font-black flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition"
+            >
+              <Plus className="w-4 h-4" />
+              <span>إنشاء طلب جديد</span>
+            </button>
+          )}
         </div>
       </div>
 

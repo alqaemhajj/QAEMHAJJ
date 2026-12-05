@@ -228,11 +228,15 @@ export const DynamicFormRenderer: React.FC<DynamicFormRendererProps> = ({
     }
     setUploadingFieldId(field.id);
     try {
+      const natField = flattened.find(({ field: f }) => f.mappedCoreKey === 'nationalId');
+      const regNat = natField ? String(valuesByFieldId[natField.field.id] || '').replace(/[^\d]/g, '') : '';
       const asset = await uploadOptimizedMedia(file, {
         kind: 'image',
         linkedRecordId: `pilgrims/dynamic_${field.key}`,
         seasonId: normalizeSeasonId(activeSeasonYear),
         seasonName: `موسم ${activeSeasonYear}هـ`,
+        scope: 'private',
+        registrationNationalId: /^[12]\d{9}$/.test(regNat) ? regNat : undefined,
         cloudinaryConfig: campaignSettings?.cloudinaryConfig,
       });
       if (asset?.url) {

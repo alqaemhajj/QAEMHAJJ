@@ -1,27 +1,29 @@
-import {
-  getDocuments,
-  recordActivityLog,
-  removeDocument,
-  setDocument,
-  subscribeToCollection,
-  updateDocument,
-} from '../lib/db';
 import { AdminUser, TrustedDevice } from '../types';
 import { sha256Hex } from './pinAuth';
 import { safeStorage } from './safeStorage';
+import { resolveApiUrl, SERVER_API_REQUIRED_ERROR } from '../lib/apiClient';
+
+function getTrustedDeviceAdminHeaders(): Record<string, string> | null {
+  try {
+    const token = (safeStorage.getItem('qaem_admin_session_token') || '').trim();
+    if (!token) return null;
+    return {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+  } catch {
+    return null;
+  }
+}
 
 /**
- * Trusted Device Recognition, Cryptographic Token Verification & Cloud Persistence
+ * Trusted Device Recognition, Cryptographic Token Verification & Server API Persistence
  *
  * Security model:
  * - Each trusted device holds a 256-bit cryptographically random `device_token` stored
- *   locally via `safeStorage` (iframe-resilient) scoped per user ID.
- * - Firestore (`trusted_devices/{docId}`) stores ONLY `SHA-256(device_token)` and
- *   `SHA-256(deviceFingerprint)` — never the raw token.
- * - Verification checks constant-time equality of BOTH `deviceTokenHash` AND
- *   `deviceFingerprint` against live non-revoked cloud records (`bypassCache: true`).
- * - Revocation by the user or Super Admin immediately invalidates the cloud record,
- *   forcing full 2FA verification on next login and disabling device biometrics.
+ *   locally via `safeStorage` scoped per user ID.
+ * - Backend (`trusted_devices/{docId}`) stores ONLY `SHA-256(device_token)` and
+ *   `SHA-256(deviceFingerprint)` — never exposes raw token hashes over the network.
  */
 
 export const TRUSTED_DEVICES_COLLECTION = 'trusted_devices';
@@ -33,23 +35,6 @@ export interface DeviceEnvironmentInfo {
   browserName: string;
   osName: string;
   deviceType: 'desktop' | 'mobile' | 'tablet';
-}
-
-function constantTimeEquals(a: string, b: string): boolean {
-  if (!a || !b || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
-}
-
-function generateCryptoHex(byteLength = 32): string {
-  const bytes = new Uint8Array(byteLength);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
 }
 
 /**
@@ -68,7 +53,6 @@ export function detectDeviceEnvironment(): DeviceEnvironmentInfo {
 
   const ua = navigator.userAgent || '';
 
-  // Detect OS
   let osName = 'Unknown OS';
   let deviceType: 'desktop' | 'mobile' | 'tablet' = 'desktop';
 
@@ -95,7 +79,6 @@ export function detectDeviceEnvironment(): DeviceEnvironmentInfo {
     deviceType = 'desktop';
   }
 
-  // Detect Browser
   let browserName = 'Browser';
   if (/Edg\//i.test(ua) || /EdgiOS|EdgA/i.test(ua)) {
     browserName = 'Edge';
@@ -121,8 +104,7 @@ export function detectDeviceEnvironment(): DeviceEnvironmentInfo {
 
 /**
  * Generates a deterministic, privacy-preserving SHA-256 fingerprint of the current
- * browser + OS + hardware/timezone environment so stolen tokens cannot be replayed
- * on a different machine.
+ * browser + OS + hardware/timezone environment.
  */
 export async function computeDeviceFingerprint(): Promise<string> {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') {
@@ -173,51 +155,115 @@ export function clearLocalTrustedDeviceCredentials(userId: string): void {
 }
 
 /**
- * Fetches all active (non-revoked) trusted devices for a specific user from Firestore.
+ * Fetches all active (non-revoked) trusted devices for a specific user via Server API.
  */
 export async function listUserTrustedDevices(userId: string): Promise<TrustedDevice[]> {
   if (!userId) return [];
+  const adminHeaders = getTrustedDeviceAdminHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') return [];
+
   try {
-    const all = await getDocuments<TrustedDevice>(TRUSTED_DEVICES_COLLECTION, { bypassCache: true });
-    return all
-      .filter((d) => d && d.userId === userId && !d.revoked)
-      .sort((a, b) => (b.lastUsedAt || b.trustedAt || '').localeCompare(a.lastUsedAt || a.trustedAt || ''));
+    const res = await fetch(
+      resolveApiUrl(`/api/auth/staff/trusted-devices?userId=${encodeURIComponent(userId)}`),
+      { method: 'GET', headers: adminHeaders }
+    );
+    if (!res.ok) return [];
+    const json = (await res.json()) as { devices?: TrustedDevice[] };
+    const list = Array.isArray(json.devices) ? json.devices : [];
+    return list.filter((d) => d && d.userId === userId && !d.revoked);
   } catch {
     return [];
   }
 }
 
 /**
- * Fetches all active trusted devices across all staff/admins (for Super Admin oversight).
+ * Fetches all active trusted devices across all staff/admins (for General Admin oversight).
  */
 export async function listAllActiveTrustedDevices(): Promise<TrustedDevice[]> {
+  const adminHeaders = getTrustedDeviceAdminHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') return [];
+
   try {
-    const all = await getDocuments<TrustedDevice>(TRUSTED_DEVICES_COLLECTION, { bypassCache: true });
-    return all
-      .filter((d) => d && !d.revoked)
-      .sort((a, b) => (b.lastUsedAt || b.trustedAt || '').localeCompare(a.lastUsedAt || a.trustedAt || ''));
+    const res = await fetch(resolveApiUrl('/api/auth/staff/trusted-devices'), {
+      method: 'GET',
+      headers: adminHeaders,
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as { devices?: TrustedDevice[] };
+    return Array.isArray(json.devices) ? json.devices : [];
   } catch {
     return [];
   }
 }
 
 /**
- * Real-time subscription to all active trusted devices.
+ * Authenticated polling subscription to active trusted devices (auto-stops on 401/logout/unmount).
  */
 export function subscribeToTrustedDevices(
   onUpdate: (devices: TrustedDevice[]) => void
 ): () => void {
-  return subscribeToCollection<TrustedDevice>(TRUSTED_DEVICES_COLLECTION, (docs) => {
-    const active = (docs || [])
-      .filter((d) => d && !d.revoked)
-      .sort((a, b) => (b.lastUsedAt || b.trustedAt || '').localeCompare(a.lastUsedAt || a.trustedAt || ''));
-    onUpdate(active);
-  });
+  const adminHeaders = getTrustedDeviceAdminHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
+    onUpdate([]);
+    return () => {};
+  }
+
+  let disposed = false;
+  let inFlight = false;
+  let timer: number | null = null;
+
+  const stop = () => {
+    disposed = true;
+    if (timer !== null && typeof window !== 'undefined') {
+      window.clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  const load = async () => {
+    if (disposed || inFlight) return;
+    const latestHeaders = getTrustedDeviceAdminHeaders();
+    if (!latestHeaders) {
+      stop();
+      onUpdate([]);
+      return;
+    }
+    inFlight = true;
+    try {
+      const res = await fetch(resolveApiUrl('/api/auth/staff/trusted-devices'), {
+        method: 'GET',
+        headers: latestHeaders,
+      });
+      if (res.status === 401 || res.status === 403) {
+        stop();
+        onUpdate([]);
+        return;
+      }
+      if (res.ok && !disposed) {
+        const json = (await res.json()) as { devices?: TrustedDevice[] };
+        onUpdate(Array.isArray(json.devices) ? json.devices : []);
+      }
+    } catch {
+      // non-blocking
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  void load();
+  if (typeof window !== 'undefined') {
+    timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void load();
+    }, 15000);
+  }
+
+  return stop;
 }
 
 /**
- * Verifies whether the current browser/device is an active trusted device for `userId`.
- * Performs constant-time comparison of BOTH SHA-256(local device_token) AND current deviceFingerprint.
+ * Verifies whether the current authenticated browser/device matches an active trusted device
+ * record returned from the Server API.
  */
 export async function verifyCurrentDeviceTrust(userId: string): Promise<TrustedDevice | null> {
   if (!userId) return null;
@@ -225,32 +271,35 @@ export async function verifyCurrentDeviceTrust(userId: string): Promise<TrustedD
   if (!rawToken || rawToken.length < 32) return null;
 
   try {
-    const [tokenHash, fingerprint, userDevices] = await Promise.all([
-      sha256Hex(rawToken),
+    const [fingerprint, userDevices] = await Promise.all([
       computeDeviceFingerprint(),
       listUserTrustedDevices(userId),
     ]);
 
-    const matched = userDevices.find(
-      (dev) =>
-        !dev.revoked &&
-        constantTimeEquals(dev.deviceTokenHash || '', tokenHash) &&
-        constantTimeEquals(dev.deviceFingerprint || '', fingerprint)
-    );
+    const localDevId = getLocalTrustedDeviceId(userId);
+    const matched =
+      userDevices.find(
+        (dev) =>
+          !dev.revoked &&
+          (!localDevId || dev.id === localDevId) &&
+          dev.deviceFingerprint === fingerprint
+      ) || null;
 
     if (!matched) {
       return null;
     }
 
-    // Update lastUsedAt silently in Firestore
     const nowIso = new Date().toISOString();
     safeStorage.setItem(`${LOCAL_DEVICE_ID_PREFIX}${userId}`, matched.id);
-    updateDocument(
-      TRUSTED_DEVICES_COLLECTION,
-      matched.id,
-      { lastUsedAt: nowIso },
-      { forceWrite: true }
-    ).catch(() => {});
+
+    const adminHeaders = getTrustedDeviceAdminHeaders();
+    if (adminHeaders && typeof fetch === 'function') {
+      fetch(resolveApiUrl('/api/auth/staff/trusted-devices/touch'), {
+        method: 'PATCH',
+        headers: adminHeaders,
+        body: JSON.stringify({ deviceId: matched.id }),
+      }).catch(() => {});
+    }
 
     return { ...matched, lastUsedAt: nowIso };
   } catch {
@@ -259,188 +308,116 @@ export async function verifyCurrentDeviceTrust(userId: string): Promise<TrustedD
 }
 
 /**
- * Registers the current device as a Trusted Device for `user` after successful 2FA or ownership proof.
- * Generates a fresh 256-bit `device_token`, stores it locally via safeStorage, and saves ONLY its hash
- * and fingerprint to Firestore (`trusted_devices`).
+ * Registers the current device as a Trusted Device for `user` strictly via Server API.
  */
 export async function registerTrustedDeviceForUser(
   user: AdminUser
 ): Promise<TrustedDevice> {
   const env = detectDeviceEnvironment();
   const fingerprint = await computeDeviceFingerprint();
-  const nowIso = new Date().toISOString();
-  const cleanEmail = (user.email || user.username || '').trim().toLowerCase();
 
-  // If this exact device is already trusted for this user, refresh its token/timestamp cleanly
-  const existing = await verifyCurrentDeviceTrust(user.id);
-  if (existing) {
-    const refreshed: TrustedDevice = {
-      ...existing,
-      deviceName: env.deviceName,
-      browserName: env.browserName,
-      osName: env.osName,
-      deviceType: env.deviceType,
-      lastUsedAt: nowIso,
-    };
-    await setDocument(TRUSTED_DEVICES_COLLECTION, existing.id, refreshed, { forceWrite: true });
-    return refreshed;
+  const adminHeaders = getTrustedDeviceAdminHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
   }
 
-  const rawToken = generateCryptoHex(32); // 256-bit cryptographic token
-  const tokenHash = await sha256Hex(rawToken);
-  const safeUserPart = (user.id || 'usr').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36);
-  const deviceId = `td_${safeUserPart}_${Date.now().toString(36)}_${generateCryptoHex(4)}`;
+  const res = await fetch(resolveApiUrl('/api/auth/staff/trusted-devices/register'), {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      deviceName: env.deviceName,
+      deviceType: env.deviceType,
+      browserName: env.browserName,
+      osName: env.osName,
+      deviceFingerprint: fingerprint,
+    }),
+  }).catch(() => null);
 
-  const record: TrustedDevice = {
-    id: deviceId,
-    userId: user.id,
-    userEmail: cleanEmail,
-    userName: user.fullName || cleanEmail,
-    deviceName: env.deviceName,
-    deviceType: env.deviceType,
-    browserName: env.browserName,
-    osName: env.osName,
-    deviceTokenHash: tokenHash,
-    deviceFingerprint: fingerprint,
-    trustedAt: nowIso,
-    lastUsedAt: nowIso,
-    biometricEnabled: false,
-    revoked: false,
-  };
+  if (!res) {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  if (!res.ok) {
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'تعذر توثيق الجهاز عبر الخادم.');
+  }
 
-  await setDocument(TRUSTED_DEVICES_COLLECTION, deviceId, record, { forceWrite: true });
-
-  // Persist raw token strictly on this client device via iframe-safe storage
-  safeStorage.setItem(`${LOCAL_TOKEN_PREFIX}${user.id}`, rawToken);
-  safeStorage.setItem(`${LOCAL_DEVICE_ID_PREFIX}${user.id}`, deviceId);
-
-  await recordActivityLog({
-    adminId: user.id,
-    adminName: user.fullName,
-    username: cleanEmail,
-    userRole: user.role,
-    category: 'الأمان والمصادقة',
-    severity: 'info',
-    action: `توثيق جهاز جديد كجهاز آمن وموثوق (${env.deviceName})`,
-    target: `المستخدم: ${user.fullName} — الجهاز: ${env.deviceName}`,
-    details: 'تم إنشاء رمز جهاز مشفر وبصمة رقمية وحفظها في السحابة لتسهيل الدخول المستقبلي.',
-  });
-
-  return record;
+  const json = (await res.json()) as { device: TrustedDevice; rawToken?: string };
+  if (json.rawToken) {
+    safeStorage.setItem(`${LOCAL_TOKEN_PREFIX}${user.id}`, json.rawToken);
+  }
+  if (json.device?.id) {
+    safeStorage.setItem(`${LOCAL_DEVICE_ID_PREFIX}${user.id}`, json.device.id);
+  }
+  return json.device;
 }
 
 /**
- * Revokes a single trusted device (by the account owner or Super Admin).
- * Permanently removes the record from Firestore and clears local credentials if matching current device.
+ * Revokes a single trusted device strictly via Server API.
  */
 export async function revokeTrustedDevice(
   device: TrustedDevice,
-  actor: { id: string; fullName: string; email: string; role: string }
+  _actor: { id: string; fullName: string; email: string; role: string }
 ): Promise<void> {
-  await removeDocument(TRUSTED_DEVICES_COLLECTION, device.id);
+  const adminHeaders = getTrustedDeviceAdminHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
 
-  // If revoking the current browser's own trusted device, clear local token immediately
+  const res = await fetch(
+    resolveApiUrl(`/api/auth/staff/trusted-devices/${encodeURIComponent(device.id)}`),
+    { method: 'DELETE', headers: adminHeaders }
+  ).catch(() => null);
+
+  if (!res) {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  if (!res.ok) {
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'غير مصرح بإلغاء توثيق هذا الجهاز.');
+  }
+
   const localDevId = getLocalTrustedDeviceId(device.userId);
   if (localDevId === device.id) {
     clearLocalTrustedDeviceCredentials(device.userId);
   }
-
-  await recordActivityLog({
-    adminId: actor.id,
-    adminName: actor.fullName,
-    username: actor.email,
-    userRole: actor.role,
-    category: 'الأمان والمصادقة',
-    severity: 'warning',
-    action: `إلغاء توثيق جهاز موثوق (${device.deviceName})`,
-    target: `حساب: ${device.userName} (${device.userEmail})`,
-    details: device.biometricEnabled
-      ? 'تم إلغاء توثيق الجهاز وتعطيل الدخول بالبصمة المرتبط به فوراً.'
-      : 'سيُطلب رمز التحقق بخطوتين (2FA) مجدداً عند أي محاولة دخول من هذا الجهاز.',
-  });
 }
 
 /**
- * Admin Oversight Action: Revokes ALL trusted devices for a target supervisor/employee
- * (e.g., upon resignation or lost device) without touching any of their operational data.
+ * Admin Oversight Action: Revokes ALL trusted devices for a target supervisor/employee strictly via Server API.
  */
 export async function revokeAllTrustedDevicesForUser(
   targetUser: AdminUser,
-  actor: { id: string; fullName: string; email: string; role: string }
+  _actor: { id: string; fullName: string; email: string; role: string }
 ): Promise<number> {
-  const userDevices = await listUserTrustedDevices(targetUser.id);
+  const adminHeaders = getTrustedDeviceAdminHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
 
-  await Promise.all(
-    userDevices.map((dev) => removeDocument(TRUSTED_DEVICES_COLLECTION, dev.id).catch(() => {}))
-  );
+  const res = await fetch(
+    resolveApiUrl(`/api/auth/staff/trusted-devices/revoke-all/${encodeURIComponent(targetUser.id)}`),
+    { method: 'POST', headers: adminHeaders }
+  ).catch(() => null);
 
-  // Clear local cache if Super Admin revoked their own devices on this browser
+  if (!res) {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  if (!res.ok) {
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'غير مصرح بإلغاء أجهزة هذا المستخدم.');
+  }
+
+  const json = (await res.json()) as { revokedCount?: number };
   clearLocalTrustedDeviceCredentials(targetUser.id);
-
-  // Bump sessionVersion so any active session on revoked devices is forced to re-authenticate cleanly
-  const nextSessionVersion = (targetUser.sessionVersion || 1) + 1;
-  await updateDocument(
-    'adminUsers',
-    targetUser.id,
-    {
-      sessionVersion: nextSessionVersion,
-      updatedAt: new Date().toISOString(),
-    },
-    { forceWrite: true }
-  ).catch(() => {});
-
-  const targetEmail = (targetUser.email || targetUser.username || '').trim().toLowerCase();
-  await recordActivityLog({
-    adminId: actor.id,
-    adminName: actor.fullName,
-    username: actor.email,
-    userRole: actor.role,
-    category: 'الأمان والمصادقة',
-    severity: 'critical',
-    action: `إلغاء توثيق جميع الأجهزة الموثوقة للمشرف (${userDevices.length} جهاز)`,
-    target: `المشرف: ${targetUser.fullName} (${targetEmail})`,
-    details:
-      'تم سحب الثقة من كافة الأجهزة المرتبطة وتعطيل البصمة عليها وإنهاء الجلسات النشطة مع الاحتفاظ الكامل بجميع البيانات التشغيلية.',
-  });
-
-  return userDevices.length;
+  return Number(json.revokedCount || 0);
 }
 
 /**
- * Records a New Device Security Alert when a login occurs from an unrecognized device,
- * storing the alert on the user profile and in the Audit Log.
+ * No-op client compatibility wrapper: New-device security alerts are recorded authoritatively on the server
+ * inside `/api/auth/staff/login` and `/api/auth/staff/google-login`.
  */
-export async function recordNewDeviceSecurityAlert(user: AdminUser): Promise<void> {
-  const env = detectDeviceEnvironment();
-  const nowIso = new Date().toISOString();
-  const cleanEmail = (user.email || user.username || '').trim().toLowerCase();
-
-  await updateDocument(
-    'adminUsers',
-    user.id,
-    {
-      lastNewDeviceAlert: {
-        deviceName: env.deviceName,
-        osName: env.osName,
-        browserName: env.browserName,
-        detectedAt: nowIso,
-        dismissed: false,
-      },
-    },
-    { forceWrite: true }
-  ).catch(() => {});
-
-  await recordActivityLog({
-    adminId: user.id,
-    adminName: user.fullName,
-    username: cleanEmail,
-    userRole: user.role,
-    category: 'الأمان والمصادقة',
-    severity: 'warning',
-    action: `تنبيه أمني: محاولة دخول من جهاز جديد غير موثوق (${env.deviceName})`,
-    target: `الحساب: ${user.fullName} (${cleanEmail})`,
-    details: 'تم اكتشاف عدم وجود الجهاز في قائمة الأجهزة الموثوقة، وتم إلزام المستخدم بإدخال رمز التحقق بخطوتين (2FA).',
-  });
+export async function recordNewDeviceSecurityAlert(_user: AdminUser): Promise<void> {
+  // Handled exclusively on the server during login flows.
 }
 
 /**

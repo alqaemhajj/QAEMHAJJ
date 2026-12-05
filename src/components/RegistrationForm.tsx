@@ -7,7 +7,7 @@ import {
   normalizeDigitsOnly,
   normalizeDateStr,
 } from '../utils/idCardOcr';
-import { getDocument } from '../lib/db';
+import { checkPilgrimDuplicateApi, registerPilgrimPublicApi } from '../lib/adminApiClient';
 import { uploadOptimizedMedia, dataUrlToFile } from '../lib/mediaManager';
 import { extractHijriYear, normalizeSeasonId } from '../lib/seasons';
 import { evaluatePackageStatus, formatRegistrationDeadlineAr } from '../utils/packageStatus';
@@ -864,23 +864,18 @@ export const RegistrationForm: React.FC<RegistrationFormProps> = ({
     const currentSeasonId = normalizeSeasonId(currentSeason);
     const currentSeasonLabel = `حج ${currentSeason}هـ`;
     try {
-      // Secure duplicate check for the CURRENT SEASON ONLY (allows re-registering across different years)
-      const seasonalDocId = `${formData.nationalId.trim()}_${currentSeason}`;
-      let existingRecord = await getDocument<Pilgrim>('pilgrims', seasonalDocId);
-      if (!existingRecord) {
-        // Also check legacy record with raw nationalId
-        const legacy = await getDocument<Pilgrim>('pilgrims', formData.nationalId.trim());
-        if (legacy && (legacy.hajjYear === currentSeason || legacy.season?.includes(currentSeason) || !legacy.hajjYear)) {
-          existingRecord = legacy;
-        }
-      }
-      if (existingRecord && existingRecord.status !== 'محذوف' && !existingRecord.isDeleted) {
+      // Server-side privacy-preserving duplicate check for CURRENT SEASON ONLY
+      const dupRes = await checkPilgrimDuplicateApi({
+        nationalId: formData.nationalId.trim(),
+        seasonYear: currentSeason,
+      });
+      if (dupRes.exists) {
         setError(`تنبيه: رقم الهوية الوطنية هذا مسجل مسبقاً في موسم حج ${currentSeason}هـ الحالي. يمكنك متابعة حالة طلبك عبر بوابة الاستعلام برقم الهوية والرقم المرجعي.`);
         setStep(2);
         return;
       }
     } catch {
-      // Continue if offline or on error
+      // Final duplicate check is also enforced atomically on POST /api/public/pilgrims/register
     }
 
     const seqNum = 1001 + (pilgrims.length || Math.floor((Date.now() % 9000)));
@@ -899,6 +894,8 @@ export const RegistrationForm: React.FC<RegistrationFormProps> = ({
             linkedRecordId: `pilgrims/${pilgrimId}`,
             seasonId: currentSeasonId,
             seasonName: currentSeasonLabel,
+            scope: 'private',
+            registrationNationalId: formData.nationalId.trim(),
             duplicateResolution: 'reuse_existing',
             maxDimension: 1200,
             quality: 0.82,
@@ -960,8 +957,28 @@ export const RegistrationForm: React.FC<RegistrationFormProps> = ({
       status: 'قيد المراجعة',
       ...(finalIdImageUrl ? { nationalIdImage: finalIdImageUrl } : {}),
     };
-    onAddPilgrim(newPilgrim);
-    setSubmittedPilgrim(newPilgrim);
+    try {
+      const regRes = await registerPilgrimPublicApi({
+        ...newPilgrim,
+        // Strip admin/financial/status fields so server assigns authoritative defaults
+        status: undefined,
+        paidAmount: undefined,
+        paymentReceived: undefined,
+        paymentApprovedByAdmin: undefined,
+        registrationReference: undefined,
+        membershipNumber: undefined,
+      });
+      const savedPilgrim = regRes.pilgrim || newPilgrim;
+      setSubmittedPilgrim(savedPilgrim);
+    } catch (err: any) {
+      setError(
+        err?.message ||
+          'تعذر إرسال طلب التسجيل عبر الخادم حالياً. يرجى التحقق من البيانات والمحاولة مرة أخرى.'
+      );
+      if (err?.status === 409) {
+        setStep(2);
+      }
+    }
   };
 
   const steps = [

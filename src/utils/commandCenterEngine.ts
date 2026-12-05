@@ -30,6 +30,15 @@ import {
   resolvePilgrimSeasonYear,
 } from './pilgrimJourneyEngine';
 import { canPerformOperation, isGeneralAdminUser, normalizeOfficialRole } from './rbac';
+import type { CrmSettingsConfig, CrmTicket } from '../types/crm';
+import type {
+  OperationalBus,
+  OperationalFlight,
+  OperationalGroup,
+  OperationalHotel,
+} from '../types/operations';
+import { evaluateTicketSla } from './crmEngine';
+import { getPilgrimRoomForLocation } from './operationsEngine';
 
 // ============================================================================
 // 1. Types & Contracts for Command & Control Center
@@ -141,6 +150,22 @@ export interface TransportHousingKPIs {
   availableRoomsCount: number;
   estimatedTotalRoomPool: number;
   roomsWithOpenBedsCount: number;
+  // Exact Phase 5 live operational inventory metrics
+  totalGroupsCount: number;
+  groupedPilgrimsCount: number;
+  ungroupedPilgrimsCount: number;
+  totalBusesCount: number;
+  assignedBusSeatsCount: number;
+  totalBusSeatsCapacity: number;
+  busSeatOccupancyRate: number;
+  totalFlightsCount: number;
+  totalHotelsCount: number;
+  totalHotelRoomsCount: number;
+  totalHotelBedsCapacity: number;
+  occupiedHotelBedsCount: number;
+  hotelOccupancyRate: number;
+  transportCompletenessRate: number;
+  housingCompletenessRate: number;
 }
 
 export interface RequirementPillarProgress {
@@ -187,6 +212,8 @@ export interface RequestBreakdownMetrics {
   resolved: number;
   open: number;
   inProgress: number;
+  overdue: number;
+  managementInterventionCount: number;
   resolutionRate: number;
 }
 
@@ -318,11 +345,14 @@ function isWithinPeriod(rawDate: string | undefined, cutoffMs: number | null): b
 }
 
 function isPilgrimExcludedOrCancelled(p: Partial<Pilgrim>): boolean {
+  const st = String(p.status || '').trim();
   return (
     Boolean(p.isDeleted) ||
-    p.status === 'محذوف' ||
-    p.status === 'مرفوض' ||
-    p.status === 'معتذر'
+    st === 'محذوف' ||
+    st === 'مرفوض' ||
+    st === 'معتذر' ||
+    st === 'ملغي' ||
+    st === 'ملغى'
   );
 }
 
@@ -391,6 +421,12 @@ export function computeCommandCenterSnapshot(params: {
   seasons?: HajjSeason[];
   requirementsConfig?: JourneyRequirementsConfig | null;
   campaignSettings?: CampaignSettings | null;
+  crmTickets?: CrmTicket[];
+  crmConfig?: CrmSettingsConfig | null;
+  operationalGroups?: OperationalGroup[];
+  operationalBuses?: OperationalBus[];
+  operationalFlights?: OperationalFlight[];
+  operationalHotels?: OperationalHotel[];
   currentAdminUser: AdminUser | null;
   filters?: Partial<CommandCenterFilters>;
   now?: Date;
@@ -414,6 +450,12 @@ export function computeCommandCenterSnapshot(params: {
   const adminUsers = params.adminUsers || [];
   const activityLogs = params.activityLogs || [];
   const feedbackList = params.feedback || [];
+  const liveCrmTickets = params.crmTickets || [];
+  const crmConfig = params.crmConfig || null;
+  const opGroups = params.operationalGroups || [];
+  const opBuses = params.operationalBuses || [];
+  const opFlights = params.operationalFlights || [];
+  const opHotels = params.operationalHotels || [];
 
   // Step A: Strictly separate Active vs Cancelled/Excluded records
   const activePool: Pilgrim[] = [];
@@ -947,8 +989,20 @@ export function computeCommandCenterSnapshot(params: {
       }
     }
 
-    // Service requests aggregation from pilgrim_journey_records
+    // Service requests aggregation from pilgrim_journey_records (skip duplicates already present in liveCrmTickets)
+    const liveCrmIdOrNumberSet = new Set<string>();
+    for (const t of liveCrmTickets) {
+      if (t.id) liveCrmIdOrNumberSet.add(t.id);
+      if (t.ticketNumber) liveCrmIdOrNumberSet.add(t.ticketNumber);
+    }
+
     for (const sr of record.serviceRequests || []) {
+      if (
+        (sr.id && liveCrmIdOrNumberSet.has(sr.id)) ||
+        (sr.ticketNumber && liveCrmIdOrNumberSet.has(sr.ticketNumber))
+      ) {
+        continue; // Authoritatively counted from live crm_tickets collection below
+      }
       if (periodCutoffMs !== null && !isWithinPeriod(sr.createdAt, periodCutoffMs)) continue;
       totalRequests += 1;
 
@@ -983,6 +1037,110 @@ export function computeCommandCenterSnapshot(params: {
           drillDown: { kind: 'journey_file', pilgrimId: pilgrim.id, focusTab: 'service_requests' },
         });
       }
+    }
+  }
+
+  // Step D2: Authoritative Phase 4 CRM Tickets reconciliation (excluding cancelled/deleted pilgrims)
+  const excludedPilgrimIds = new Set<string>();
+  const excludedPilgrimNats = new Set<string>();
+  for (const p of allPilgrims) {
+    if (isPilgrimExcludedOrCancelled(p)) {
+      if (p.id) excludedPilgrimIds.add(p.id);
+      if (p.nationalId) excludedPilgrimNats.add(String(p.nationalId).trim());
+    }
+  }
+  const filteredPilgrimIds = new Set(filteredPilgrims.map((p) => p.id));
+  const filteredPilgrimNats = new Set(filteredPilgrims.map((p) => String(p.nationalId || '').trim()));
+  const hasPilgrimScopeFilter =
+    filters.season !== 'all' ||
+    filters.packageTitle !== 'all' ||
+    filters.group !== 'all' ||
+    filters.supervisor !== 'all';
+
+  let overdueRequestsCount = 0;
+  let managementInterventionRequestsCount = 0;
+
+  for (const ticket of liveCrmTickets) {
+    // Strictly exclude tickets belonging to cancelled/rejected/deleted pilgrims
+    const linkedToExcluded =
+      (ticket.pilgrimId && excludedPilgrimIds.has(ticket.pilgrimId)) ||
+      (ticket.pilgrimNationalId && excludedPilgrimNats.has(String(ticket.pilgrimNationalId).trim()));
+    if (linkedToExcluded) continue;
+
+    if (hasPilgrimScopeFilter) {
+      const inScope =
+        (ticket.pilgrimId && filteredPilgrimIds.has(ticket.pilgrimId)) ||
+        (ticket.pilgrimNationalId && filteredPilgrimNats.has(String(ticket.pilgrimNationalId).trim()));
+      if (!inScope) continue;
+    }
+
+    if (periodCutoffMs !== null && !isWithinPeriod(ticket.createdAt, periodCutoffMs)) continue;
+
+    totalRequests += 1;
+    const isTerminal = ticket.status === 'تم الحل' || ticket.status === 'مغلق';
+    const slaEval = evaluateTicketSla(ticket, crmConfig, nowDate);
+    if (slaEval.isOverdue) overdueRequestsCount += 1;
+
+    if (isTerminal) {
+      resolvedRequests += 1;
+      const resolver = findOrEnsureStaff(ticket.assignedToName || ticket.createdByName, 'الإشراف المكتبي');
+      if (resolver) resolver.requestsResolved += 1;
+
+      const cMs = parseTimestampMs(ticket.createdAt);
+      const rMs = parseTimestampMs(ticket.firstResponseAt || ticket.resolvedAt);
+      if (cMs !== null && rMs !== null && rMs >= cMs) {
+        responseDurationHours.push((rMs - cMs) / (1000 * 60 * 60));
+      }
+    } else {
+      if (ticket.status === 'جديد') openRequests += 1;
+      else inProgressRequests += 1;
+
+      const isComplaint = ticket.categoryName.includes('شكوى');
+      const needsManagement =
+        isComplaint ||
+        ticket.priority === 'عاجل' ||
+        slaEval.isOverdue ||
+        ticket.department === 'الإدارة العامة';
+      if (needsManagement) managementInterventionRequestsCount += 1;
+
+      const mappedDept: OfficialAdminRole =
+        ticket.department === 'الإشراف المالي'
+          ? 'الإشراف المالي'
+          : ticket.department === 'الإشراف الديني'
+          ? 'الإشراف الديني'
+          : ticket.department === 'الإشراف الثقافي'
+          ? 'الإشراف الثقافي'
+          : ticket.department === 'الإدارة العامة'
+          ? 'الإدارة العامة'
+          : 'الإشراف المكتبي';
+
+      alerts.push({
+        id: `alert_crm_${ticket.id}`,
+        category: 'unhandled_complaint',
+        categoryLabel: slaEval.isOverdue
+          ? 'تأخر طلب CRM (SLA)'
+          : isComplaint
+          ? 'شكوى مفتوحة'
+          : 'طلب خدمة مفتوح',
+        severity:
+          slaEval.isOverdue || ticket.priority === 'عاجل' || isComplaint
+            ? 'critical'
+            : ticket.priority === 'مرتفع'
+            ? 'high'
+            : 'medium',
+        severityWeight: slaEval.isOverdue ? 97 : ticket.priority === 'عاجل' ? 95 : isComplaint ? 91 : 65,
+        title: `#${ticket.ticketNumber}: ${ticket.subject}`,
+        description: `للحاج ${ticket.pilgrimName} — القسم: ${ticket.department} — الحالة: ${ticket.status}${
+          slaEval.overdueLabel ? ` (${slaEval.overdueLabel})` : ''
+        }`,
+        department: mappedDept,
+        dueDate: ticket.createdAt?.slice(0, 10),
+        isOverdue: slaEval.isOverdue,
+        affectedCount: 1,
+        pilgrimId: ticket.pilgrimId,
+        pilgrimName: ticket.pilgrimName,
+        drillDown: { kind: 'tab', tab: 'serviceCenter' },
+      });
     }
   }
 
@@ -1058,22 +1216,118 @@ export function computeCommandCenterSnapshot(params: {
     });
   }
 
-  // Step F: Room Capacity & Availability (Real room counts + spare beds/pool from package capacity)
-  const occupiedRoomsCount = roomOccupancyMap.size;
-  let roomsWithOpenBedsCount = 0;
-  for (const occupantsCount of roomOccupancyMap.values()) {
-    if (occupantsCount < 4) roomsWithOpenBedsCount += 1;
-  }
-  const totalPackageCapacity = packages.reduce(
-    (sum, p) => sum + (typeof p.maxCapacity === 'number' && p.maxCapacity > 0 ? p.maxCapacity : 0),
-    0
+  // Step F: Exact Phase 5 Room, Bus, Flight & Group Capacity Reconciliation
+  const groupedPilgrimsCount = filteredPilgrims.filter((p) =>
+    Boolean(String(p.groupNumber || p.groupName || '').trim())
+  ).length;
+  const ungroupedPilgrimsCount = Math.max(0, filteredPilgrims.length - groupedPilgrimsCount);
+  const distinctAssignedGroups = new Set(
+    filteredPilgrims
+      .map((p) => String(p.groupNumber || p.groupName || '').trim())
+      .filter(Boolean)
   );
-  const estimatedTotalRoomPool =
-    totalPackageCapacity > 0
-      ? Math.max(occupiedRoomsCount, Math.ceil(totalPackageCapacity / 4))
-      : Math.max(occupiedRoomsCount, Math.ceil(Math.max(filteredPilgrims.length, 4) / 4));
-  const unallocatedRooms = Math.max(0, estimatedTotalRoomPool - occupiedRoomsCount);
-  const availableRoomsCount = unallocatedRooms + roomsWithOpenBedsCount;
+  const totalGroupsCount = opGroups.length > 0 ? opGroups.length : distinctAssignedGroups.size;
+
+  const assignedBusSeatsCount = filteredPilgrims.filter(
+    (p) => !isAirPackageOrPilgrim(p, null) && Boolean(String(p.busNumber || '').trim() && String(p.busSeat || '').trim())
+  ).length;
+  const totalBusesCount =
+    opBuses.length > 0
+      ? opBuses.length
+      : new Set(
+          filteredPilgrims
+            .filter((p) => !isAirPackageOrPilgrim(p, null))
+            .map((p) => String(p.busNumber || '').trim())
+            .filter(Boolean)
+        ).size;
+  const totalBusSeatsCapacity =
+    opBuses.length > 0
+      ? opBuses.reduce((sum, b) => sum + Math.max(1, Number(b.capacity || 49)), 0)
+      : totalBusesCount * 49;
+  const busSeatOccupancyRate =
+    totalBusSeatsCapacity > 0
+      ? Math.min(100, Math.round((assignedBusSeatsCount / totalBusSeatsCapacity) * 100))
+      : 0;
+
+  const totalFlightsCount =
+    opFlights.length > 0
+      ? opFlights.length
+      : new Set(
+          filteredPilgrims
+            .filter((p) => isAirPackageOrPilgrim(p, null))
+            .map((p) => String(p.flightNumberOutbound || '').trim())
+            .filter(Boolean)
+        ).size;
+
+  let occupiedRoomsCount = roomOccupancyMap.size;
+  let roomsWithOpenBedsCount = 0;
+  let estimatedTotalRoomPool = 0;
+  let availableRoomsCount = 0;
+  let totalHotelRoomsCount = 0;
+  let totalHotelBedsCapacity = 0;
+  let occupiedHotelBedsCount = 0;
+
+  if (opHotels.length > 0) {
+    occupiedRoomsCount = 0;
+    roomsWithOpenBedsCount = 0;
+    let emptyRoomsCount = 0;
+    for (const hotel of opHotels) {
+      for (const room of hotel.rooms || []) {
+        totalHotelRoomsCount += 1;
+        const cap = Math.max(1, Number(room.capacity || room.bedsCount || 4));
+        totalHotelBedsCapacity += cap;
+        const occ = filteredPilgrims.filter(
+          (p) => getPilgrimRoomForLocation(p, hotel.location) === String(room.roomNumber || '').trim()
+        ).length;
+        occupiedHotelBedsCount += Math.min(occ, cap);
+        if (occ > 0) {
+          occupiedRoomsCount += 1;
+          if (occ < cap) roomsWithOpenBedsCount += 1;
+        } else {
+          emptyRoomsCount += 1;
+        }
+      }
+    }
+    estimatedTotalRoomPool = Math.max(totalHotelRoomsCount, occupiedRoomsCount);
+    availableRoomsCount = emptyRoomsCount + roomsWithOpenBedsCount;
+  } else {
+    for (const occupantsCount of roomOccupancyMap.values()) {
+      if (occupantsCount < 4) roomsWithOpenBedsCount += 1;
+      occupiedHotelBedsCount += occupantsCount;
+    }
+    const totalPackageCapacity = packages.reduce(
+      (sum, p) => sum + (typeof p.maxCapacity === 'number' && p.maxCapacity > 0 ? p.maxCapacity : 0),
+      0
+    );
+    estimatedTotalRoomPool =
+      totalPackageCapacity > 0
+        ? Math.max(occupiedRoomsCount, Math.ceil(totalPackageCapacity / 4))
+        : Math.max(occupiedRoomsCount, Math.ceil(Math.max(filteredPilgrims.length, 4) / 4));
+    const unallocatedRooms = Math.max(0, estimatedTotalRoomPool - occupiedRoomsCount);
+    availableRoomsCount = unallocatedRooms + roomsWithOpenBedsCount;
+    totalHotelRoomsCount = estimatedTotalRoomPool;
+    totalHotelBedsCapacity = estimatedTotalRoomPool * 4;
+  }
+
+  const hotelOccupancyRate =
+    totalHotelBedsCapacity > 0
+      ? Math.min(100, Math.round((occupiedHotelBedsCount / totalHotelBedsCapacity) * 100))
+      : 0;
+
+  const transportReadyCount =
+    Math.max(0, airPilgrimsCount - incompleteTicketsCount) +
+    Math.max(0, busPilgrimsCount - unassignedSeatsCount);
+  const transportCompletenessRate =
+    filteredPilgrims.length > 0
+      ? Math.min(100, Math.round((transportReadyCount / filteredPilgrims.length) * 100))
+      : 0;
+  const housingCompletenessRate =
+    filteredPilgrims.length > 0
+      ? Math.min(
+          100,
+          Math.round(((filteredPilgrims.length - unhousedPilgrimsCount) / filteredPilgrims.length) * 100)
+        )
+      : 0;
 
   // Step G: Activity Logs -> Staff Recent Activity
   for (const log of activityLogs) {
@@ -1224,6 +1478,21 @@ export function computeCommandCenterSnapshot(params: {
       availableRoomsCount,
       estimatedTotalRoomPool,
       roomsWithOpenBedsCount,
+      totalGroupsCount,
+      groupedPilgrimsCount,
+      ungroupedPilgrimsCount,
+      totalBusesCount,
+      assignedBusSeatsCount,
+      totalBusSeatsCapacity,
+      busSeatOccupancyRate,
+      totalFlightsCount,
+      totalHotelsCount: opHotels.length,
+      totalHotelRoomsCount,
+      totalHotelBedsCapacity,
+      occupiedHotelBedsCount,
+      hotelOccupancyRate,
+      transportCompletenessRate,
+      housingCompletenessRate,
     },
     requirementPillars,
     departmentPerformance,
@@ -1241,6 +1510,8 @@ export function computeCommandCenterSnapshot(params: {
       resolved: resolvedRequests,
       open: openRequests,
       inProgress: inProgressRequests,
+      overdue: overdueRequestsCount,
+      managementInterventionCount: managementInterventionRequestsCount + lowRatingComplaints.length,
       resolutionRate:
         totalReqDenom > 0 ? Math.round((resolvedRequests / totalReqDenom) * 100) : 0,
     },

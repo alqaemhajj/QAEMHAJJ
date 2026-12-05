@@ -946,9 +946,9 @@ export async function exportAlQaemExcelReport(options: AlQaemExcelReportOptions)
   URL.revokeObjectURL(url);
 
   // Automatic Audit Trail for every Excel report export across the entire platform
-  import('../lib/db')
-    .then(({ recordActivityLog }) =>
-      recordActivityLog({
+  import('../lib/governanceDb')
+    .then(({ recordAuditEvent }) =>
+      recordAuditEvent({
         adminId: 'report-export',
         adminName: generatedBy,
         username: generatedBy,

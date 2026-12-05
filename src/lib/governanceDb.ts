@@ -1,17 +1,4 @@
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  setDoc,
-} from 'firebase/firestore';
-import { auth, db } from './firebase';
-import {
-  createSystemBackupSnapshot,
-  recordActivityLog,
-  subscribeToCollection,
-} from './db';
+import { auth } from './firebase';
 import type { AdminUser, PermissionModuleId } from '../types';
 import type {
   AuditLogOutcome,
@@ -22,11 +9,11 @@ import type {
   SystemBackupRecord,
 } from '../types/reportsAndGovernance';
 import {
-  buildVerifiedBackupBundle,
-  runSandboxRestoreVerification,
-  selectBackupsToPrune,
-} from '../utils/backupIntegrityEngine';
-import { dedupeAsyncRequest } from '../utils/performanceGuard';
+  ADMIN_REALTIME_POLL_MS,
+  createServerPollingSubscription,
+  SECONDARY_CATALOG_POLL_MS,
+} from './adminApiClient';
+import { resolveApiUrl } from './apiClient';
 import { fetchWithTimeout } from '../utils/safeFetch';
 import { safeStorage } from '../utils/safeStorage';
 
@@ -55,16 +42,16 @@ export async function buildVerifiedAdminHeaders(
     'Content-Type': 'application/json',
   };
   let bearerToken: string | null = null;
-  try {
-    const fbToken = await auth.currentUser?.getIdToken();
-    if (fbToken) bearerToken = fbToken;
-  } catch {
-    // Non-Google PIN staff session
+  const storedSess = (safeStorage.getItem('qaem_admin_session_token') || '').trim();
+  if (storedSess && storedSess.startsWith('qaem_sess_')) {
+    bearerToken = storedSess;
   }
   if (!bearerToken) {
-    const storedSess = safeStorage.getItem('qaem_admin_session_token');
-    if (storedSess && storedSess.startsWith('qaem_sess_')) {
-      bearerToken = storedSess;
+    try {
+      const fbToken = await auth.currentUser?.getIdToken();
+      if (fbToken) bearerToken = fbToken;
+    } catch {
+      // Non-Google PIN staff session
     }
   }
   if (bearerToken) {
@@ -91,7 +78,7 @@ export async function verifyServerPermission(params: {
 }): Promise<{ allowed: boolean; error?: string; verifiedByServer: boolean }> {
   try {
     const headers = await buildVerifiedAdminHeaders(params.currentAdminUser);
-    const resp = await fetchWithTimeout('/api/governance/authorize', {
+    const resp = await fetchWithTimeout(resolveApiUrl('/api/governance/authorize'), {
       method: 'POST',
       headers,
       timeoutMs: 6000,
@@ -103,7 +90,7 @@ export async function verifyServerPermission(params: {
     });
     const ct = resp.headers.get('content-type') || '';
     if (!ct.includes('application/json')) {
-      return { allowed: true, verifiedByServer: false };
+      return { allowed: false, error: 'تعذر التحقق من صلاحية العملية عبر الخادم.', verifiedByServer: false };
     }
     const json = await resp.json().catch(() => ({}));
     if (resp.ok && json?.allowed) {
@@ -115,13 +102,20 @@ export async function verifyServerPermission(params: {
       verifiedByServer: true,
     };
   } catch {
-    // Offline/static fallback — client RBAC guard remains active
-    return { allowed: true, verifiedByServer: false };
+    return {
+      allowed: false,
+      error: 'تعذر الاتصال بخادم التحقق من الصلاحيات لإتمام العملية.',
+      verifiedByServer: false,
+    };
   }
 }
 
 export async function recordAuditEvent(params: {
   adminUser?: AdminUser | null;
+  adminId?: string;
+  adminName?: string;
+  username?: string;
+  userRole?: string;
   department?: string;
   category?:
     | 'تسجيل دخول / خروج'
@@ -139,22 +133,129 @@ export async function recordAuditEvent(params: {
   previousValue?: string;
   newValue?: string;
   result?: AuditLogOutcome;
-}) {
-  return recordActivityLog({
-    adminId: params.adminUser?.id || 'system',
-    adminName: params.adminUser?.fullName || 'مستخدم النظام',
-    username: params.adminUser?.username || 'system',
-    userRole: params.adminUser?.role || 'مستخدم',
-    department: params.department || params.adminUser?.role || 'الإدارة العامة',
-    category: params.category || 'المشرفين والإعدادات',
-    severity: params.result === 'مرفوض أمنياً' ? 'critical' : params.result === 'فشل' ? 'warning' : params.severity || 'info',
-    action: params.action,
-    target: params.target,
-    details: params.details,
-    previousValue: params.previousValue,
-    newValue: params.newValue,
-    result: params.result || 'نجاح',
+}): Promise<any> {
+  try {
+    const headers = await buildVerifiedAdminHeaders(params.adminUser);
+    if (!headers.Authorization) return null;
+    const resp = await fetchWithTimeout(resolveApiUrl('/api/governance/audit-events'), {
+      method: 'POST',
+      headers,
+      timeoutMs: 6000,
+      body: JSON.stringify({
+        department: params.department || params.adminUser?.role || params.userRole || 'الإدارة العامة',
+        category: params.category || 'المشرفين والإعدادات',
+        severity:
+          params.result === 'مرفوض أمنياً'
+            ? 'critical'
+            : params.result === 'فشل'
+            ? 'warning'
+            : params.severity || 'info',
+        action: params.action,
+        target: params.target,
+        details: params.details,
+        previousValue: params.previousValue,
+        newValue: params.newValue,
+        result: params.result || 'نجاح',
+      }),
+    });
+    if (!resp.ok) return null;
+    const json = await resp.json().catch(() => ({}));
+    if (json?.entry && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('qaem-activity-logged', { detail: json.entry }));
+    }
+    return json?.entry || null;
+  } catch {
+    return null;
+  }
+}
+
+export interface DailyAuditLogsResponse {
+  ok: boolean;
+  date: string;
+  dayTotalCount: number;
+  filteredTotalCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  availableUsers: string[];
+  items: any[];
+}
+
+export async function fetchDailyAuditLogsApi(params: {
+  date: string;
+  page?: number;
+  pageSize?: number;
+  q?: string;
+  category?: string;
+  user?: string;
+  all?: boolean;
+}): Promise<DailyAuditLogsResponse> {
+  const qs = new URLSearchParams({
+    date: params.date,
+    page: String(params.page || 1),
+    pageSize: String(params.pageSize || 50),
   });
+  if (params.q?.trim()) qs.set('q', params.q.trim());
+  if (params.category && params.category !== 'all') qs.set('category', params.category);
+  if (params.user && params.user !== 'all') qs.set('user', params.user);
+  if (params.all) qs.set('all', 'true');
+
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لاستعراض سجل العمليات.');
+  }
+  const resp = await fetchWithTimeout(resolveApiUrl(`/api/governance/audit-logs/daily?${qs.toString()}`), {
+    method: 'GET',
+    headers,
+    timeoutMs: 10000,
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.error || 'تعذر جلب سجل العمليات اليومي من الخادم.');
+  }
+  return json as DailyAuditLogsResponse;
+}
+
+export async function fetchTodayAuditLogsCount(dateStr: string): Promise<number> {
+  try {
+    const headers = await buildVerifiedAdminHeaders();
+    if (!headers.Authorization) return 0;
+    const resp = await fetchWithTimeout(
+      resolveApiUrl(`/api/governance/audit-logs/daily-count?date=${encodeURIComponent(dateStr)}`),
+      { method: 'GET', headers, timeoutMs: 6000 }
+    );
+    if (!resp.ok) return 0;
+    const json = await resp.json().catch(() => ({}));
+    return Number(json?.count || 0);
+  } catch {
+    return 0;
+  }
+}
+
+export function subscribeToAuditLogsFeed(
+  callback: (items: any[]) => void,
+  limit = 200
+): () => void {
+  return createServerPollingSubscription(
+    async () => {
+      const headers = await buildVerifiedAdminHeaders();
+      if (!headers.Authorization) return [];
+      const resp = await fetchWithTimeout(
+        resolveApiUrl(`/api/governance/audit-logs?limit=${Math.min(200, Math.max(10, limit))}`),
+        { method: 'GET', headers, timeoutMs: 8000 }
+      );
+      if (resp.status === 401) {
+        const err: any = new Error('Unauthorized');
+        err.status = 401;
+        throw err;
+      }
+      if (!resp.ok) return [];
+      const json = await resp.json().catch(() => ({}));
+      return Array.isArray(json?.items) ? json.items : [];
+    },
+    callback,
+    { intervalMs: ADMIN_REALTIME_POLL_MS }
+  );
 }
 
 // ============================================================================
@@ -162,48 +263,72 @@ export async function recordAuditEvent(params: {
 // ============================================================================
 export function subscribeToReportPresets(
   callback: (presets: SavedReportPreset[]) => void
-) {
-  return subscribeToCollection<SavedReportPreset>(REPORT_PRESETS_COLLECTION, (items) => {
-    const sorted = [...items].sort((a, b) =>
-      String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''))
-    );
-    callback(sorted);
-  });
+): () => void {
+  return createServerPollingSubscription(
+    async () => {
+      const headers = await buildVerifiedAdminHeaders();
+      if (!headers.Authorization) return [];
+      const resp = await fetchWithTimeout(resolveApiUrl('/api/governance/report-presets'), {
+        method: 'GET',
+        headers,
+        timeoutMs: 8000,
+      });
+      if (resp.status === 401) {
+        const err: any = new Error('Unauthorized');
+        err.status = 401;
+        throw err;
+      }
+      if (!resp.ok) return [];
+      const json = await resp.json().catch(() => ({}));
+      return Array.isArray(json?.items) ? (json.items as SavedReportPreset[]) : [];
+    },
+    callback,
+    { intervalMs: SECONDARY_CATALOG_POLL_MS }
+  );
 }
 
 export async function saveReportPreset(
   preset: SavedReportPreset,
   actor?: AdminUser | null
 ): Promise<SavedReportPreset> {
-  return dedupeAsyncRequest(`save_preset:${preset.id}`, async () => {
-    await setDoc(doc(db, REPORT_PRESETS_COLLECTION, preset.id), preset, { merge: true });
-    await recordAuditEvent({
-      adminUser: actor,
-      category: 'تصدير الكشوفات والتقارير',
-      action: 'حفظ إعداد تقرير مخصص (Preset)',
-      target: preset.name,
-      details: `التقرير: ${preset.reportId} | عدد الأعمدة المختارة: ${preset.filters.selectedColumnKeys.length}`,
-      newValue: JSON.stringify(preset.filters).slice(0, 400),
-      result: 'نجاح',
-    });
-    return preset;
+  const headers = await buildVerifiedAdminHeaders(actor);
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لحفظ إعدادات التقرير.');
+  }
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/governance/report-presets'), {
+    method: 'POST',
+    headers,
+    timeoutMs: 8000,
+    body: JSON.stringify(preset),
   });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.error || 'تعذر حفظ إعداد التقرير عبر الخادم.');
+  }
+  return (json.preset || preset) as SavedReportPreset;
 }
 
 export async function deleteReportPreset(
   presetId: string,
-  presetName: string,
+  _presetName: string,
   actor?: AdminUser | null
 ): Promise<void> {
-  await deleteDoc(doc(db, REPORT_PRESETS_COLLECTION, presetId));
-  await recordAuditEvent({
-    adminUser: actor,
-    category: 'تصدير الكشوفات والتقارير',
-    action: 'حذف إعداد تقرير محفوظ',
-    target: presetName,
-    previousValue: presetId,
-    result: 'نجاح',
-  });
+  const headers = await buildVerifiedAdminHeaders(actor);
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لحذف إعداد التقرير.');
+  }
+  const resp = await fetchWithTimeout(
+    resolveApiUrl(`/api/governance/report-presets/${encodeURIComponent(presetId)}`),
+    {
+      method: 'DELETE',
+      headers,
+      timeoutMs: 8000,
+    }
+  );
+  if (!resp.ok) {
+    const json = await resp.json().catch(() => ({}));
+    throw new Error(json?.error || 'تعذر حذف إعداد التقرير عبر الخادم.');
+  }
 }
 
 // ============================================================================
@@ -211,54 +336,70 @@ export async function deleteReportPreset(
 // ============================================================================
 export async function loadBackupScheduleConfig(): Promise<BackupScheduleConfig> {
   try {
-    const snap = await getDoc(doc(db, 'settings', BACKUP_SCHEDULE_DOC_ID));
-    if (snap.exists()) {
-      return {
-        ...DEFAULT_BACKUP_SCHEDULE,
-        ...(snap.data() as Partial<BackupScheduleConfig>),
-        id: 'backup_schedule',
-      };
-    }
+    const headers = await buildVerifiedAdminHeaders();
+    if (!headers.Authorization) return DEFAULT_BACKUP_SCHEDULE;
+    const resp = await fetchWithTimeout(resolveApiUrl('/api/governance/backup-schedule'), {
+      method: 'GET',
+      headers,
+      timeoutMs: 8000,
+    });
+    if (!resp.ok) return DEFAULT_BACKUP_SCHEDULE;
+    const json = await resp.json().catch(() => ({}));
+    return {
+      ...DEFAULT_BACKUP_SCHEDULE,
+      ...(json?.config || {}),
+      id: 'backup_schedule',
+    };
   } catch {
-    // default fallback
+    return DEFAULT_BACKUP_SCHEDULE;
   }
-  return DEFAULT_BACKUP_SCHEDULE;
 }
 
 export async function saveBackupScheduleConfig(
   config: BackupScheduleConfig,
   actor: AdminUser | null
 ): Promise<BackupScheduleConfig> {
-  const prev = await loadBackupScheduleConfig();
-  const next: BackupScheduleConfig = {
-    ...config,
-    id: 'backup_schedule',
-    retentionCount: Math.max(3, Math.min(50, Number(config.retentionCount) || 15)),
-    updatedAt: new Date().toISOString(),
-    updatedBy: actor?.fullName || 'الإدارة العامة',
-  };
-  await setDoc(doc(db, 'settings', BACKUP_SCHEDULE_DOC_ID), next, { merge: true });
-  await recordAuditEvent({
-    adminUser: actor,
-    category: 'المشرفين والإعدادات',
-    action: 'تحديث جدولة النسخ الاحتياطي الدوري',
-    target: 'إعدادات النسخ الاحتياطي',
-    previousValue: `التكرار: ${prev.frequency} | الاحتفاظ: ${prev.retentionCount}`,
-    newValue: `التكرار: ${next.frequency} | الاحتفاظ: ${next.retentionCount} | مفعّل: ${next.enabled ? 'نعم' : 'لا'}`,
-    result: 'نجاح',
+  const headers = await buildVerifiedAdminHeaders(actor);
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة الإدارة العامة لتعديل جدولة النسخ الاحتياطي.');
+  }
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/governance/backup-schedule'), {
+    method: 'PUT',
+    headers,
+    timeoutMs: 8000,
+    body: JSON.stringify(config),
   });
-  return next;
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.error || 'تعذر حفظ جدولة النسخ الاحتياطي عبر الخادم.');
+  }
+  return json.config as BackupScheduleConfig;
 }
 
 export function subscribeToSystemBackups(
   callback: (backups: SystemBackupRecord[]) => void
-) {
-  return subscribeToCollection<SystemBackupRecord>(SYSTEM_BACKUPS_COLLECTION, (items) => {
-    const sorted = [...items].sort((a, b) =>
-      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-    );
-    callback(sorted);
-  });
+): () => void {
+  return createServerPollingSubscription(
+    async () => {
+      const headers = await buildVerifiedAdminHeaders();
+      if (!headers.Authorization) return [];
+      const resp = await fetchWithTimeout(resolveApiUrl('/api/governance/backups'), {
+        method: 'GET',
+        headers,
+        timeoutMs: 10000,
+      });
+      if (resp.status === 401) {
+        const err: any = new Error('Unauthorized');
+        err.status = 401;
+        throw err;
+      }
+      if (!resp.ok) return [];
+      const json = await resp.json().catch(() => ({}));
+      return Array.isArray(json?.items) ? (json.items as SystemBackupRecord[]) : [];
+    },
+    callback,
+    { intervalMs: SECONDARY_CATALOG_POLL_MS }
+  );
 }
 
 export async function createProtectedBackupNow(params: {
@@ -272,105 +413,89 @@ export async function createProtectedBackupNow(params: {
   bundleJson: string;
   fileName: string;
 }> {
-  return dedupeAsyncRequest('create_protected_backup_now', async () => {
-    const rawSnapshot = await createSystemBackupSnapshot();
-    const collectionsOnly: Record<string, any[]> = {};
-    for (const [k, v] of Object.entries(rawSnapshot.data || {})) {
-      if (Array.isArray(v)) {
-        collectionsOnly[k] = v;
-      }
-    }
-
-    const { bundle, jsonString, sizeBytes } = await buildVerifiedBackupBundle({
-      seasonYear: params.seasonYear,
-      collectionsData: collectionsOnly,
-      failedCollections: rawSnapshot.summary.failedCollections,
-      exportedAt: rawSnapshot.exportedAt,
-    });
-
-    const record: SystemBackupRecord = {
-      id: bundle.backupId,
-      versionLabel: bundle.versionLabel,
-      triggerType: params.triggerType || 'manual',
+  const headers = await buildVerifiedAdminHeaders(params.actor);
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة الإدارة العامة لإنشاء النسخة الاحتياطية.');
+  }
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/governance/backups/snapshot'), {
+    method: 'POST',
+    headers,
+    timeoutMs: 30000,
+    body: JSON.stringify({
       seasonYear: params.seasonYear || '1448',
-      createdAt: bundle.exportedAt,
-      createdBy: params.actor?.fullName || 'الإدارة العامة',
-      createdByRole: params.actor?.role || 'الإدارة العامة',
-      totalCollections: bundle.summary.totalCollections,
-      totalDocuments: bundle.summary.totalDocuments,
-      sizeBytes,
-      sha256Checksum: bundle.sha256Checksum,
-      collectionCounts: bundle.counts,
-      failedCollections: bundle.summary.failedCollections,
-      status: bundle.summary.failedCollections.length === 0 ? 'verified' : 'partial',
+      triggerType: params.triggerType || 'manual',
       notes: params.notes || '',
-    };
-
-    // Persist immutable backup record in Firestore
-    await setDoc(doc(db, SYSTEM_BACKUPS_COLLECTION, record.id), record);
-
-    const fileName = `qaem-backup-${record.versionLabel}-${params.seasonYear || '1448'}.json`;
-    if (params.downloadFile !== false && typeof document !== 'undefined') {
-      const blob = new Blob([jsonString], { type: 'application/json;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = fileName;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-    }
-
-    await recordAuditEvent({
-      adminUser: params.actor,
-      category: 'المشرفين والإعدادات',
-      action: 'إنشاء نسخة احتياطية موثقة بـ SHA-256',
-      target: `${record.versionLabel} (${record.id})`,
-      details: `المجموعات: ${record.totalCollections} | السجلات: ${record.totalDocuments} | البصمة: ${record.sha256Checksum.slice(0, 16)}...`,
-      newValue: `SHA-256: ${record.sha256Checksum}`,
-      result: record.status === 'verified' ? 'نجاح' : 'فشل',
-    });
-
-    // Check retention count (non-destructive notice only — system_backups are append-only in Firestore)
-    try {
-      const schedule = await loadBackupScheduleConfig();
-      const allSnap = await getDocs(collection(db, SYSTEM_BACKUPS_COLLECTION));
-      const allRecords = allSnap.docs.map((d) => d.data() as SystemBackupRecord);
-      const excess = selectBackupsToPrune(allRecords, schedule.retentionCount);
-      if (excess.length > 0 && params.triggerType === 'scheduled') {
-        await setDoc(
-          doc(db, 'settings', BACKUP_SCHEDULE_DOC_ID),
-          { lastAutomatedBackupAt: record.createdAt },
-          { merge: true }
-        );
-      }
-    } catch {
-      // non-blocking
-    }
-
-    return { record, bundleJson: jsonString, fileName };
+    }),
   });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.error || 'تعذر إنشاء النسخة الاحتياطية عبر الخادم.');
+  }
+
+  const record = json.record as SystemBackupRecord;
+  const bundleJson = String(json.bundleJson || '');
+  const fileName = String(
+    json.fileName || `qaem-backup-${record?.versionLabel || 'snapshot'}-${params.seasonYear || '1448'}.json`
+  );
+
+  if (params.downloadFile !== false && typeof document !== 'undefined' && bundleJson) {
+    const blob = new Blob([bundleJson], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
+
+  return { record, bundleJson, fileName };
+}
+
+export async function downloadServerSystemBackupSnapshot(
+  actor: AdminUser | null,
+  seasonYear = '1448'
+): Promise<{
+  fileName: string;
+  totalCollections: number;
+  totalDocuments: number;
+  exportedAt: string;
+  failedCollections: string[];
+}> {
+  const res = await createProtectedBackupNow({
+    actor,
+    seasonYear,
+    triggerType: 'manual',
+    notes: 'تصدير نسخة احتياطية شاملة من الإعدادات',
+    downloadFile: true,
+  });
+  return {
+    fileName: res.fileName,
+    totalCollections: res.record.totalCollections,
+    totalDocuments: res.record.totalDocuments,
+    exportedAt: res.record.createdAt,
+    failedCollections: res.record.failedCollections || [],
+  };
 }
 
 export async function runAndLogSandboxRestoreTest(params: {
   rawBundle: unknown;
   actor: AdminUser | null;
 }): Promise<BackupRestoreTestResult> {
-  const result = await runSandboxRestoreVerification(
-    params.rawBundle,
-    params.actor?.fullName || 'الإدارة العامة'
-  );
-
-  await recordAuditEvent({
-    adminUser: params.actor,
-    category: 'المشرفين والإعدادات',
-    action: 'اختبار استعادة النسخة الاحتياطية (بيئة معزولة Sandbox)',
-    target: `${result.versionLabel} (${result.backupId})`,
-    details: `التطابق الأمني SHA-256: ${result.checksumVerified ? 'مطابق' : 'غير مطابق'} | المجموعات: ${result.totalCollectionsTested} | السجلات المختبرة: ${result.totalRecordsSimulated} | بيانات الإنتاج لم تُمس`,
-    newValue: result.overallStatus === 'passed' ? 'نجح الاختبار بنسبة 100%' : result.errors.join(' | '),
-    result: result.overallStatus === 'passed' ? 'نجاح' : 'فشل',
+  const headers = await buildVerifiedAdminHeaders(params.actor);
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة الإدارة العامة لتنفيذ اختبار الاستعادة.');
+  }
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/governance/backups/verify-restore'), {
+    method: 'POST',
+    headers,
+    timeoutMs: 25000,
+    body: JSON.stringify({ bundle: params.rawBundle }),
   });
-
-  return result;
+  const json = await resp.json().catch(() => ({}));
+  if (!json?.verification) {
+    throw new Error(json?.error || 'تعذر تنفيذ اختبار الاستعادة على الخادم.');
+  }
+  return json.verification as BackupRestoreTestResult;
 }

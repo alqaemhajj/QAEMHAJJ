@@ -1,7 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-import { toPng } from 'html-to-image';
-import { jsPDF } from 'jspdf';
 import {
   Download,
   Loader2,
@@ -75,6 +73,10 @@ export const PilgrimDigitalCard: React.FC<PilgrimDigitalCardProps> = ({
     setExportingPdf(true);
     setExportNote(null);
     try {
+      const [{ toPng }, { jsPDF }] = await Promise.all([
+        import('html-to-image'),
+        import('jspdf'),
+      ]);
       const dataUrl = await toPng(cardRef.current, {
         cacheBust: true,
         pixelRatio: 2.5,

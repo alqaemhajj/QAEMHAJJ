@@ -13,12 +13,15 @@ import {
 } from 'lucide-react';
 import { Pilgrim } from '../../types';
 import { DualCalendarDatePicker } from '../common/DualCalendarDatePicker';
-import { recordActivityLog, updateDocument } from '../../lib/db';
 import {
   getPilgrimPaymentDeclaration,
   getPilgrimVaccinationDeclaration,
 } from '../../utils/pilgrimDeclarations';
 import { formatDualDateSummary } from '../../utils/dualCalendar';
+import {
+  resolveApiUrl,
+  SERVER_API_REQUIRED_ERROR,
+} from '../../lib/apiClient';
 
 interface PilgrimPaymentVaccinationCardProps {
   pilgrim: Pilgrim;
@@ -99,7 +102,6 @@ export const PilgrimPaymentVaccinationCard: React.FC<PilgrimPaymentVaccinationCa
     setIsSaving(true);
     try {
       const nowIso = new Date().toISOString();
-      const docId = pilgrim.id || pilgrim.nationalId;
 
       const patch: Partial<Pilgrim> = {
         paymentReportedByPilgrim: effectivePaymentChecked,
@@ -114,23 +116,7 @@ export const PilgrimPaymentVaccinationCard: React.FC<PilgrimPaymentVaccinationCa
         vaccinationReportedAt: vaccinationChecked ? nowIso : '',
       };
 
-      const saved = await updateDocument('pilgrims', docId, {
-        ...patch,
-        nationalId: pilgrim.nationalId,
-        firstName: pilgrim.firstName,
-      });
-
-      if (!saved) {
-        throw new Error('تعذر حفظ البيانات في قاعدة البيانات حالياً. يرجى المحاولة مرة أخرى.');
-      }
-
-      const updatedPilgrim: Pilgrim = {
-        ...pilgrim,
-        ...patch,
-      };
-      onUpdated(updatedPilgrim);
-
-      // Build detailed Arabic audit log entry with exact dates entered by the pilgrim
+      // Build detailed Arabic audit log summary sent with server self-update
       const logParts: string[] = [];
       if (effectivePaymentChecked) {
         const payDateText =
@@ -152,17 +138,35 @@ export const PilgrimPaymentVaccinationCard: React.FC<PilgrimPaymentVaccinationCa
         logParts.push('حالة التطعيم: لم يُطعم بعد');
       }
 
-      const fullName = `${pilgrim.firstName || ''} ${pilgrim.lastName || ''}`.trim();
+      if (!pilgrim.nationalId || !pilgrim.registrationReference) {
+        throw new Error('تعذر التحقق من بيانات الحاج المرجعية لإتمام التحديث.');
+      }
 
-      void recordActivityLog({
-        adminName: `الحاج: ${fullName}`,
-        userRole: 'بوابة الحاج',
-        category: 'بوابة الحاج والتسجيل',
-        action: 'تحديث حالة السداد والتطعيم من بوابة الحاج',
-        target: `${fullName} (${pilgrim.nationalId})`,
-        details: logParts.join(' | '),
-      });
+      let serverUpdatedPilgrim: Pilgrim | null = null;
+      const resp = await fetch(resolveApiUrl('/api/pilgrim/portal/self-update'), {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Pilgrim-National-Id': pilgrim.nationalId.trim(),
+          'X-Pilgrim-Reference': pilgrim.registrationReference.trim(),
+        },
+        body: JSON.stringify({ patch, auditDetails: logParts.join(' | ') }),
+      }).catch(() => null);
 
+      if (!resp) {
+        throw new Error(SERVER_API_REQUIRED_ERROR);
+      }
+      const json = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        pilgrim?: Pilgrim;
+        error?: string;
+      };
+      if (!resp.ok || !json.ok || !json.pilgrim) {
+        throw new Error(json.error || 'تعذر حفظ التحديثات عبر الخادم.');
+      }
+      serverUpdatedPilgrim = json.pilgrim;
+
+      onUpdated(serverUpdatedPilgrim);
       setSuccessMsg('تم تحديث بياناتك وإبلاغ إدارة القافلة بحالة السداد والتطعيم بنجاح');
     } catch (err: any) {
       setErrorMsg(err?.message || 'حدث خطأ أثناء حفظ البيانات. يرجى المحاولة مرة أخرى.');

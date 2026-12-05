@@ -1,27 +1,64 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { Pilgrim, HajjPackage, Announcement, AdminUser, CampaignSettings, PilgrimFeedback, NotificationItem, HajjSeason } from './types';
-import { initialPilgrims, hajjPackages as defaultPackages, announcements as defaultAnnouncements, initialAdminUsers, defaultCampaignSettings, defaultSiteTexts } from './data/initialData';
+import { hajjPackages as defaultPackages, announcements as defaultAnnouncements, initialAdminUsers, defaultCampaignSettings } from './data/initialData';
 import { Navbar, GuideTabId } from './components/Navbar';
 import { Footer } from './components/Footer';
 import { Home } from './components/Home';
-import { RegistrationForm } from './components/RegistrationForm';
-import { PilgrimPortal } from './components/PilgrimPortal';
-import { AdminDashboard } from './components/AdminDashboard';
-import { PackagesView } from './components/PackagesView';
-import { GuideView } from './components/GuideView';
-import { AiAdvisor } from './components/AiAdvisor';
-import { ContactView } from './components/ContactView';
-import { Share2, WifiOff, AlertTriangle } from 'lucide-react';
+import { WifiOff, AlertTriangle } from 'lucide-react';
 import { auth } from './lib/firebase';
+
+const RegistrationForm = lazy(() =>
+  import('./components/RegistrationForm').then((m) => ({ default: m.RegistrationForm }))
+);
+const PilgrimPortal = lazy(() =>
+  import('./components/PilgrimPortal').then((m) => ({ default: m.PilgrimPortal }))
+);
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
+const PackagesView = lazy(() =>
+  import('./components/PackagesView').then((m) => ({ default: m.PackagesView }))
+);
+const GuideView = lazy(() =>
+  import('./components/GuideView').then((m) => ({ default: m.GuideView }))
+);
+const AiAdvisor = lazy(() =>
+  import('./components/AiAdvisor').then((m) => ({ default: m.AiAdvisor }))
+);
+const ContactView = lazy(() =>
+  import('./components/ContactView').then((m) => ({ default: m.ContactView }))
+);
 import { PWAInstallButton } from './components/pwa/PWAInstallButton';
-import { 
-  getDocuments, getDocument, setDocument, updateDocument, removeDocument, 
-  subscribeToCollection, subscribeToDocument, testFirestoreConnection, recordActivityLog,
-  getSeasonPilgrims, subscribeToSeasonPilgrims, ensureSystemSeededOnce,
-  subscribeToCentralSyncState, CentralSyncState
-} from './lib/db';
+import { subscribeToCentralSyncState, type CentralSyncState } from './utils/networkSync';
+import { recordAuditEvent as recordActivityLog } from './lib/governanceDb';
+import {
+  createAdminPilgrimApi,
+  createAnnouncementApi,
+  createPackageApi,
+  createServerPollingSubscription,
+  createStaffUserApi,
+  deleteAdminPilgrimApi,
+  deleteAnnouncementApi,
+  deletePackageApi,
+  deleteStaffUserApi,
+  fetchAdminCampaignSettingsApi,
+  fetchAdminFeedbackApi,
+  fetchAdminPilgrimsApi,
+  fetchNotificationsApi,
+  fetchPublicBootstrapApi,
+  fetchStaffUsersApi,
+  registerPilgrimPublicApi,
+  SECONDARY_CATALOG_POLL_MS,
+  staffGoogleLoginApi,
+  updateAdminPilgrimApi,
+  updateAnnouncementApi,
+  updateCampaignSettingsApi,
+  updatePackageApi,
+  updateStaffUserApi,
+} from './lib/adminApiClient';
 import { runMediaStorageAuditAndCleanup } from './lib/mediaManager';
+import { resolveApiUrl } from './lib/apiClient';
 import {
   ensureInitialSeasonsOnce,
   subscribeToSeasons,
@@ -33,25 +70,32 @@ import {
 import { calculatePilgrimStatsBreakdown, getActiveSeasonYear } from './utils/pilgrimStats';
 import { processDueScheduledNotifications } from './lib/notifications';
 import {
-  DEFAULT_ROLE_PERMISSIONS,
   isGeneralAdminUser,
   isSuperAdminGoogleEmail,
   migrateAdminUserRecord,
   SUPER_ADMIN_GOOGLE_EMAIL,
 } from './utils/rbac';
-import { MASTER_DEFAULT_PIN_HASH } from './utils/pinAuth';
 import { DynamicFormTemplate } from './types/dynamicForms';
 import { subscribeToDynamicForms } from './lib/dynamicFormsDb';
 import { safeStorage } from './utils/safeStorage';
 import { appendPilgrimJourneyTimelineEvent } from './lib/pilgrimJourneyClient';
 import { fetchWithTimeout } from './utils/safeFetch';
-import { recordNewDeviceSecurityAlert, verifyCurrentDeviceTrust } from './utils/trustedDevices';
+import { computeDeviceFingerprint, detectDeviceEnvironment, getLocalTrustedToken } from './utils/trustedDevices';
 import type { AdminAuthMethod } from './components/AdminAuthGate';
 import { detectAutomatedPilgrimNotifications } from './utils/pilgrimPortalEngine';
 import { dispatchAutomatedNotificationsForPilgrim } from './lib/pilgrimExperienceDb';
 
 export default function App() {
-  const [currentView, setCurrentView] = useState('home');
+  const [currentView, setCurrentView] = useState(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const requestedView = (params.get('view') || '').trim().toLowerCase();
+      if (requestedView === 'portal' || params.has('verify')) {
+        return 'portal';
+      }
+    }
+    return 'home';
+  });
   const [pilgrims, setPilgrims] = useState<Pilgrim[]>([]);
   const [packages, setPackages] = useState<HajjPackage[]>(defaultPackages);
   const [announcements, setAnnouncements] = useState<Announcement[]>(defaultAnnouncements);
@@ -67,6 +111,7 @@ export default function App() {
   const [pendingSuperAdmin2FA, setPendingSuperAdmin2FA] = useState<AdminUser | null>(null);
   const [authGateNotice, setAuthGateNotice] = useState<string>('');
   const superAdmin2faVerifiedRef = useRef<boolean>(false);
+  const adminInitRanRef = useRef<boolean>(false);
   const [loading, setLoading] = useState(true);
   const [guideSubTab, setGuideSubTab] = useState<GuideTabId>('all');
   const [adminSubTab, setAdminSubTab] = useState<string>('dashboard');
@@ -93,9 +138,9 @@ export default function App() {
     safeStorage.setItem('qaem_theme_preference', theme);
   }, [theme]);
 
-  const handleToggleTheme = () => {
+  const handleToggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  };
+  }, []);
 
   // Global Site Font Scale controlled from Admin Dashboard (compact: 90%, normal: 100%, large: 110%)
   useEffect(() => {
@@ -186,49 +231,18 @@ export default function App() {
       if (!canonicalKey) continue;
 
       const existing = seenByKey.get(canonicalKey) || (normName ? seenByName.get(normName) : undefined);
-      if (existing) {
-        if (item.pin && item.pin !== MASTER_DEFAULT_PIN_HASH && existing.pin === MASTER_DEFAULT_PIN_HASH) {
-          existing.pin = item.pin;
-          updateDocument('adminUsers', existing.id, { pin: item.pin }, { forceWrite: true }).catch(() => {});
-        }
-        duplicateIdsToDelete.push(item.id);
-      } else {
+      if (!existing) {
         const migrated = migrateAdminUserRecord(item, campaignSettings.rolePermissionTemplates);
         seenByKey.set(canonicalKey, migrated);
         if (normName) seenByName.set(normName, migrated);
       }
     }
 
-    if (duplicateIdsToDelete.length > 0) {
-      duplicateIdsToDelete.forEach((dupId) => {
-        removeDocument('adminUsers', dupId).catch(() => {});
-      });
-    }
-
     return Array.from(seenByKey.values());
   };
 
-  // Initialize and Test Connection
+  // Initialize Auth Listener and Public Bootstrap Sync (Zero Direct Firestore Access)
   useEffect(() => {
-    testFirestoreConnection();
-
-    // Ensure one-time initial database seed only if database is brand-new and never seeded before
-    ensureSystemSeededOnce({
-      defaultPackages,
-      defaultAnnouncements,
-      defaultCampaignSettings,
-      initialAdminUsers,
-    }).catch(() => {});
-
-    // Always pre-load live adminUsers from Firestore (even before login) so stale initialAdminUsers never shadows updated PINs
-    getDocuments<AdminUser>('adminUsers', { bypassCache: true })
-      .then((rawAdmins) => {
-        if (rawAdmins && rawAdmins.length > 0) {
-          const synced = deduplicateAndSyncAdmins(rawAdmins);
-          if (synced.length > 0) setAdminUsers(synced);
-        }
-      })
-      .catch(() => {});
 
     // Auth Listener — STRICT Super Admin Google Whitelist (ONLY alqaemhajj313@gmail.com)
     const unsubscribeAuth = onAuthStateChanged(auth, async (user: User | null) => {
@@ -253,98 +267,51 @@ export default function App() {
             return;
           }
 
-          const rawAdmins = await getDocuments<AdminUser>('adminUsers', { bypassCache: true });
-          const admins = deduplicateAndSyncAdmins(rawAdmins);
-          if (admins.length > 0) setAdminUsers(admins);
+          const [idToken, fingerprint] = await Promise.all([
+            user.getIdToken(),
+            computeDeviceFingerprint(),
+          ]);
+          const devEnv = detectDeviceEnvironment();
+          const localDevToken =
+            safeStorage.getItem(`qaem_td_token_email_${SUPER_ADMIN_GOOGLE_EMAIL}`) ||
+            getLocalTrustedToken('usr-1');
 
-          const existingOwner = admins.find(
-            (a) =>
-              a.id === 'usr-1' ||
-              a.isSuperAdminOwner === true ||
-              isSuperAdminGoogleEmail(a.email) ||
-              isSuperAdminGoogleEmail(a.username) ||
-              normalizeAdminKey(a.username) === 'admin'
+          const loginRes = await staffGoogleLoginApi({
+            idToken,
+            deviceToken: localDevToken,
+            deviceFingerprint: fingerprint,
+            deviceName: devEnv.deviceName,
+            browserName: devEnv.browserName,
+            osName: devEnv.osName,
+          });
+
+          const superAdminRecord = migrateAdminUserRecord(
+            loginRes.user,
+            campaignSettings.rolePermissionTemplates
           );
 
-          let superAdminRecord: AdminUser;
-          if (existingOwner) {
-            superAdminRecord = migrateAdminUserRecord(
-              {
-                ...existingOwner,
-                username: SUPER_ADMIN_GOOGLE_EMAIL,
-                email: SUPER_ADMIN_GOOGLE_EMAIL,
-                isSuperAdminOwner: true,
-                role: 'الإدارة العامة',
-                status: 'active',
-                sessionVersion: existingOwner.sessionVersion || 1,
-              },
-              campaignSettings.rolePermissionTemplates
-            );
-            if (
-              normalizeAdminKey(existingOwner.username) !== SUPER_ADMIN_GOOGLE_EMAIL ||
-              !existingOwner.isSuperAdminOwner
-            ) {
-              updateDocument('adminUsers', superAdminRecord.id, superAdminRecord, {
-                forceWrite: true,
-              }).catch(() => {});
-            }
-          } else {
-            superAdminRecord = {
-              id: 'usr-1',
-              username: SUPER_ADMIN_GOOGLE_EMAIL,
-              email: SUPER_ADMIN_GOOGLE_EMAIL,
-              pin: '',
-              fullName: 'المدير العام للقافلة (المالك الرئيسي)',
-              role: 'الإدارة العامة',
-              status: 'active',
-              isSuperAdminOwner: true,
-              mustChangePassword: false,
-              totpEnabled: false,
-              sessionVersion: 1,
-              assignedSeason: 'موسم 1448هـ',
-              assignedCaravan: 'جميع القوافل والأفواج',
-              detailedPermissions: DEFAULT_ROLE_PERMISSIONS['الإدارة العامة'],
-              permissions: {
-                managePilgrims: true,
-                manageAnnouncements: true,
-                managePackages: true,
-                manageStaff: true,
-                manageFinance: true,
-                manageReligiousGuide: true,
-                manageTravelKit: true,
-                manageNotifications: true,
-                manageGifts: true,
-                manageCultural: true,
-              },
-              createdAt: new Date().toISOString().split('T')[0],
-            };
-            await setDocument('adminUsers', 'usr-1', superAdminRecord, { forceWrite: true });
-          }
-
-          // If Super Admin has enabled optional 2FA, check if current device is trusted before requiring 6-digit TOTP
           if (
-            superAdminRecord.totpEnabled &&
-            superAdminRecord.totpSecret &&
+            loginRes.step === 'totp_verify' &&
+            loginRes.challengeToken &&
             !superAdmin2faVerifiedRef.current
           ) {
-            const trustedDev = await verifyCurrentDeviceTrust(superAdminRecord.id);
-            if (trustedDev) {
-              superAdmin2faVerifiedRef.current = true;
-            } else {
-              void recordNewDeviceSecurityAlert(superAdminRecord);
-              setPendingSuperAdmin2FA(superAdminRecord);
-              setAdminLoggedIn(false);
-              setCurrentAdminUser(null);
-              return;
-            }
+            safeStorage.setItem('qaem_pending_2fa_challenge', loginRes.challengeToken);
+            setPendingSuperAdmin2FA(superAdminRecord);
+            setAdminLoggedIn(false);
+            setCurrentAdminUser(null);
+            return;
           }
 
+          if (loginRes.token) {
+            safeStorage.setItem('qaem_admin_session_token', loginRes.token);
+          }
+          superAdmin2faVerifiedRef.current = true;
           setPendingSuperAdmin2FA(null);
           setAuthGateNotice('');
           setAdminLoggedIn(true);
           setCurrentAdminUser(superAdminRecord);
-        } catch (e) {
-          console.warn("Auth-related data fetch notice:", e);
+        } catch {
+          // Non-blocking fallback when auth profile hydration is offline
         }
       } else {
         superAdmin2faVerifiedRef.current = false;
@@ -361,41 +328,32 @@ export default function App() {
       }
     });
 
-    // Immediate lightweight non-blocking fetch with short timeout for settings/campaign
-    fetchWithTimeout('/api/settings/campaign', { timeoutMs: 4000 })
-      .then((res) => {
-        const ct = res.headers.get('content-type') || '';
-        return res.ok && ct.includes('application/json') ? res.json() : null;
-      })
-      .then((payload) => {
-        if (payload?.data) {
-          setCampaignSettings((prev) => ({
-            ...prev,
-            ...payload.data,
-          }));
-        }
-      })
-      .catch(() => {});
+    const applyPublicBootstrap = (boot: Awaited<ReturnType<typeof fetchPublicBootstrapApi>>) => {
+      if (boot.packages.length > 0) setPackages(boot.packages);
+      if (boot.announcements.length > 0) setAnnouncements(boot.announcements);
+      if (boot.campaignSettings) {
+        setCampaignSettings((prev) => ({
+          ...prev,
+          ...boot.campaignSettings,
+          rolePermissionTemplates:
+            prev.rolePermissionTemplates ||
+            (boot.campaignSettings as CampaignSettings).rolePermissionTemplates,
+        }));
+      }
+      if (boot.seasons.length > 0) setSeasons(boot.seasons as HajjSeason[]);
+      if (boot.dynamicForms.length > 0) {
+        setDynamicForms(boot.dynamicForms as DynamicFormTemplate[]);
+      }
+    };
 
-    // Ensure one-time initial seasons registry exists
-    ensureInitialSeasonsOnce({
-      activeYear: '1448',
-      packageIds: defaultPackages.map((p) => p.id),
-      announcementIds: defaultAnnouncements.map((a) => a.id),
-    }).catch(() => {});
+    const unsubBootstrap = createServerPollingSubscription(
+      fetchPublicBootstrapApi,
+      applyPublicBootstrap,
+      { intervalMs: SECONDARY_CATALOG_POLL_MS }
+    );
 
-    // Real-time Subscriptions (Packages, Announcements, Campaign Settings, Seasons)
-    const unsubPackages = subscribeToCollection<HajjPackage>('packages', (data) => {
-      if (data.length > 0) setPackages(data);
-    });
-    const unsubAnnouncements = subscribeToCollection<Announcement>('announcements', (data) => {
-      if (data.length > 0) setAnnouncements(data);
-    });
-    const unsubSettings = subscribeToDocument<CampaignSettings>('settings', 'campaign', (data) => {
-      if (data) setCampaignSettings(data);
-    });
     const unsubSeasons = subscribeToSeasons((data) => {
-      setSeasons(data);
+      if (data.length > 0) setSeasons(data);
     });
     const unsubDynamicForms = subscribeToDynamicForms((data) => {
       setDynamicForms(data);
@@ -403,9 +361,7 @@ export default function App() {
 
     return () => {
       unsubscribeAuth();
-      unsubPackages();
-      unsubAnnouncements();
-      unsubSettings();
+      unsubBootstrap();
       unsubSeasons();
       unsubDynamicForms();
     };
@@ -419,45 +375,53 @@ export default function App() {
     '1448';
   const activeSeasonId = activeSeasonObj?.id || normalizeSeasonId(activeSeasonYear);
 
-  // Real-time & direct season-scoped pilgrims subscription (adapts automatically if active season changes)
+  // Authenticated season-scoped pilgrims polling (strictly attached ONLY when admin is logged in)
   useEffect(() => {
-    let mounted = true;
-    getSeasonPilgrims<Pilgrim>(activeSeasonYear)
-      .then((directPilgrims) => {
-        if (mounted && directPilgrims.length > 0) {
-          setPilgrims(directPilgrims);
-        }
-      })
-      .catch(() => {});
-
-    const unsubPilgrims = subscribeToSeasonPilgrims<Pilgrim>(activeSeasonYear, (data) => {
-      if (mounted) setPilgrims(data);
-    });
-
+    if (!adminLoggedIn) {
+      setPilgrims([]);
+      return;
+    }
+    const unsubPilgrims = createServerPollingSubscription<Pilgrim[]>(
+      () => fetchAdminPilgrimsApi(activeSeasonYear),
+      (data) => setPilgrims(data),
+      { intervalMs: 12000 }
+    );
     return () => {
-      mounted = false;
       unsubPilgrims();
     };
-  }, [activeSeasonYear]);
+  }, [adminLoggedIn, activeSeasonYear]);
 
   const refreshAllData = async () => {
     try {
-      const [freshPilgrims, freshPackages, freshAnnouncements, freshSettings] = await Promise.all([
-        getSeasonPilgrims<Pilgrim>(activeSeasonYear),
-        getDocuments<HajjPackage>('packages'),
-        getDocuments<Announcement>('announcements'),
-        getDocument<CampaignSettings>('settings', 'campaign'),
+      const [boot, freshPilgrims, freshAdminSettings] = await Promise.all([
+        fetchPublicBootstrapApi().catch(() => null),
+        adminLoggedIn ? fetchAdminPilgrimsApi(activeSeasonYear).catch(() => []) : Promise.resolve([]),
+        adminLoggedIn ? fetchAdminCampaignSettingsApi().catch(() => null) : Promise.resolve(null),
       ]);
-      setPilgrims(freshPilgrims);
-      if (freshPackages.length > 0) setPackages(freshPackages);
-      if (freshAnnouncements.length > 0) setAnnouncements(freshAnnouncements);
-      if (freshSettings) setCampaignSettings(freshSettings);
-    } catch (e) {
-      console.warn('Manual refresh notice:', e);
+      if (adminLoggedIn) setPilgrims(freshPilgrims);
+      if (boot) {
+        if (boot.packages.length > 0) setPackages(boot.packages);
+        if (boot.announcements.length > 0) setAnnouncements(boot.announcements);
+        if (boot.seasons.length > 0) setSeasons(boot.seasons as HajjSeason[]);
+        if (boot.dynamicForms.length > 0) {
+          setDynamicForms(boot.dynamicForms as DynamicFormTemplate[]);
+        }
+      }
+      if (freshAdminSettings) {
+        setCampaignSettings(freshAdminSettings);
+      } else if (boot?.campaignSettings) {
+        setCampaignSettings((prev) => ({
+          ...prev,
+          ...boot.campaignSettings,
+          rolePermissionTemplates: prev.rolePermissionTemplates,
+        }));
+      }
+    } catch {
+      // Offline cache remains active on manual refresh failure
     }
   };
 
-  // Privileged Real-time Subscriptions (Admin Users, Feedback, Notifications)
+  // Privileged Authenticated Polling Subscriptions (Admin Users, Feedback, Notifications)
   // Strictly attached ONLY when an administrative session is authenticated
   useEffect(() => {
     if (!adminLoggedIn) {
@@ -466,70 +430,82 @@ export default function App() {
       return;
     }
 
-    const unsubAdmins = subscribeToCollection<AdminUser>('adminUsers', (data) => {
-      if (data.length > 0) {
-        const uniqueAdmins = deduplicateAndSyncAdmins(data);
-        setAdminUsers(uniqueAdmins);
-        // Live session sync: update currentAdminUser permissions or force instant logout
-        // if account was suspended, deleted, or sessionVersion was incremented (e.g. Freeze / 2FA reset)
-        setCurrentAdminUser((prevUser) => {
-          if (!prevUser) return null;
-          const updatedSelf = uniqueAdmins.find(
-            (u) =>
-              u.id === prevUser.id ||
-              normalizeAdminKey(u.username) === normalizeAdminKey(prevUser.username) ||
-              (u.email && prevUser.email && normalizeAdminKey(u.email) === normalizeAdminKey(prevUser.email))
-          );
-
-          const isOwner = Boolean(
-            prevUser.isSuperAdminOwner || isSuperAdminGoogleEmail(prevUser.email || prevUser.username)
-          );
-
-          if (!updatedSelf && !isOwner) {
-            superAdmin2faVerifiedRef.current = false;
-            auth.signOut().catch(() => {});
-            setAdminLoggedIn(false);
-            setPendingSuperAdmin2FA(null);
-            setAuthGateNotice('تم حذف حسابك أو إنهاء جلستك من قِبل المالك الرئيسي للنظام.');
-            return null;
-          }
-
-          if (!updatedSelf) return prevUser;
-
-          const prevVer = prevUser.sessionVersion || 1;
-          const nextVer = updatedSelf.sessionVersion || 1;
-          if (!isOwner && (updatedSelf.status === 'suspended' || nextVer > prevVer)) {
-            superAdmin2faVerifiedRef.current = false;
-            auth.signOut().catch(() => {});
-            setAdminLoggedIn(false);
-            setPendingSuperAdmin2FA(null);
-            setAuthGateNotice(
-              updatedSelf.status === 'suspended'
-                ? 'تم تجميد وإيقاف حسابك فوراً من قِبل المالك الرئيسي للنظام وتم تسجيل خروجك تلقائياً.'
-                : 'تم إنهاء جلستك النشطة من قِبل المالك الرئيسي (إعادة تعيين المصادقة أو تحديث أمني). يرجى تسجيل الدخول مجدداً.'
+    const unsubAdmins = createServerPollingSubscription<AdminUser[]>(
+      () => fetchStaffUsersApi(),
+      (data) => {
+        if (data.length > 0) {
+          const uniqueAdmins = deduplicateAndSyncAdmins(data);
+          setAdminUsers(uniqueAdmins);
+          setCurrentAdminUser((prevUser) => {
+            if (!prevUser) return null;
+            const updatedSelf = uniqueAdmins.find(
+              (u) =>
+                u.id === prevUser.id ||
+                normalizeAdminKey(u.username) === normalizeAdminKey(prevUser.username) ||
+                (u.email && prevUser.email && normalizeAdminKey(u.email) === normalizeAdminKey(prevUser.email))
             );
-            return null;
-          }
-          return updatedSelf;
-        });
-      }
-    });
-    const unsubFeedback = subscribeToCollection<PilgrimFeedback>('feedback', (data) => {
-      setFeedback(
-        data.sort((a, b) =>
-          String(typeof b.createdAt === 'string' ? b.createdAt : '').localeCompare(
-            String(typeof a.createdAt === 'string' ? a.createdAt : '')
+
+            const isOwner = Boolean(
+              prevUser.isSuperAdminOwner || isSuperAdminGoogleEmail(prevUser.email || prevUser.username)
+            );
+
+            if (!updatedSelf && !isOwner) {
+              superAdmin2faVerifiedRef.current = false;
+              auth.signOut().catch(() => {});
+              setAdminLoggedIn(false);
+              setPendingSuperAdmin2FA(null);
+              setAuthGateNotice('تم حذف حسابك أو إنهاء جلستك من قِبل المالك الرئيسي للنظام.');
+              return null;
+            }
+
+            if (!updatedSelf) return prevUser;
+
+            const prevVer = prevUser.sessionVersion || 1;
+            const nextVer = updatedSelf.sessionVersion || 1;
+            if (!isOwner && (updatedSelf.status === 'suspended' || nextVer > prevVer)) {
+              superAdmin2faVerifiedRef.current = false;
+              auth.signOut().catch(() => {});
+              setAdminLoggedIn(false);
+              setPendingSuperAdmin2FA(null);
+              setAuthGateNotice(
+                updatedSelf.status === 'suspended'
+                  ? 'تم تجميد وإيقاف حسابك فوراً من قِبل المالك الرئيسي للنظام وتم تسجيل خروجك تلقائياً.'
+                  : 'تم إنهاء جلستك النشطة من قِبل المالك الرئيسي (إعادة تعيين المصادقة أو تحديث أمني). يرجى تسجيل الدخول مجدداً.'
+              );
+              return null;
+            }
+            return updatedSelf;
+          });
+        }
+      },
+      { intervalMs: 15000 }
+    );
+
+    const unsubFeedback = createServerPollingSubscription<PilgrimFeedback[]>(
+      () => fetchAdminFeedbackApi(),
+      (data) => {
+        setFeedback(
+          [...data].sort((a, b) =>
+            String(typeof b.createdAt === 'string' ? b.createdAt : '').localeCompare(
+              String(typeof a.createdAt === 'string' ? a.createdAt : '')
+            )
           )
-        )
-      );
-    });
-    const unsubNotifications = subscribeToCollection<NotificationItem>('notifications', (data) => {
-      setNotifications(
-        data.sort((a, b) =>
-          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-        )
-      );
-    });
+        );
+      },
+      { intervalMs: 20000 }
+    );
+
+    const unsubNotifications = createServerPollingSubscription<NotificationItem[]>(
+      () => fetchNotificationsApi(),
+      (data) => {
+        setNotifications(
+          [...data].sort((a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          )
+        );
+      },
+      { intervalMs: 15000 }
+    );
 
     return () => {
       unsubAdmins();
@@ -550,40 +526,44 @@ export default function App() {
     return () => clearInterval(timer);
   }, [adminLoggedIn, notifications, pilgrims]);
 
-  // Safe Admin Session Verification & Background Media Cleanup (Never overwrites existing packages/settings)
+  // Safe Admin Session Verification & Background Media Cleanup (Runs at most once per admin session)
   useEffect(() => {
     const isMaster = isGeneralAdminUser(currentAdminUser) || isMasterAdminAlias(currentAdminUser?.username);
 
-    if (adminLoggedIn && currentAdminUser && !isMaster) {
-      setLoading(false);
-      return;
-    }
-
     if (!adminLoggedIn) {
+      adminInitRanRef.current = false;
       const timer = setTimeout(() => setLoading(false), 350);
       return () => clearTimeout(timer);
     }
 
-    if (!isMaster) return;
+    if (currentAdminUser && !isMaster) {
+      setLoading(false);
+      return;
+    }
 
+    if (!isMaster || adminInitRanRef.current) {
+      setLoading(false);
+      return;
+    }
+
+    adminInitRanRef.current = true;
     const verifyAdminAndOptimizeStorage = async () => {
       try {
-        await ensureSystemSeededOnce({
-          defaultPackages,
-          defaultAnnouncements,
-          defaultCampaignSettings,
-          initialAdminUsers,
-        });
-
-        const existingAdmins = await getDocuments<AdminUser>('adminUsers');
+        const [fullCampaignSettings, existingAdmins] = await Promise.all([
+          fetchAdminCampaignSettingsApi().catch(() => null),
+          fetchStaffUsersApi().catch(() => []),
+        ]);
+        if (fullCampaignSettings) {
+          setCampaignSettings(fullCampaignSettings);
+        }
         if (existingAdmins.length > 0) {
           deduplicateAndSyncAdmins(existingAdmins);
         }
 
         // Run background media audit to migrate any legacy Base64 fields to Storage URLs & clean orphans
         runMediaStorageAuditAndCleanup().catch(() => {});
-      } catch (e) {
-        console.warn('Admin verification notice:', e);
+      } catch {
+        // Non-blocking background maintenance
       } finally {
         setLoading(false);
       }
@@ -598,6 +578,29 @@ export default function App() {
     userRole: currentAdminUser?.role || 'مدير عام (Master Admin)',
   });
 
+  const handlePublicRegisterPilgrim = async (newPilgrim: Pilgrim) => {
+    const pSeasonYear = extractHijriYear(newPilgrim.seasonYear || newPilgrim.hajjYear || activeSeasonYear);
+    const regRes = await registerPilgrimPublicApi({
+      ...newPilgrim,
+      seasonYear: pSeasonYear,
+      hajjYear: newPilgrim.hajjYear || pSeasonYear,
+      season: newPilgrim.season || `موسم حج ${pSeasonYear}هـ`,
+      status: undefined,
+      paidAmount: undefined,
+      paymentReceived: undefined,
+      paymentApprovedByAdmin: undefined,
+      registrationReference: undefined,
+      membershipNumber: undefined,
+    });
+    const saved = regRes.pilgrim;
+    linkEntityToSeason({
+      seasonIdOrYear: pSeasonYear,
+      entityType: 'pilgrim',
+      entityId: saved.id,
+      note: `تسجيل الحاج: ${saved.firstName} ${saved.lastName}`,
+    }).catch(() => {});
+  };
+
   const handleAddPilgrim = async (newPilgrim: Pilgrim) => {
     const pSeasonYear = extractHijriYear(newPilgrim.seasonYear || newPilgrim.hajjYear || activeSeasonYear);
     const enriched: Pilgrim = {
@@ -606,23 +609,14 @@ export default function App() {
       hajjYear: newPilgrim.hajjYear || pSeasonYear,
       season: newPilgrim.season || `موسم حج ${pSeasonYear}هـ`,
     };
-    await setDocument('pilgrims', enriched.id, enriched);
+    const saved = await createAdminPilgrimApi(enriched);
+    setPilgrims((prev) => [saved, ...prev.filter((p) => p.id !== saved.id)]);
     linkEntityToSeason({
       seasonIdOrYear: pSeasonYear,
       entityType: 'pilgrim',
-      entityId: enriched.id,
-      note: `تسجيل الحاج: ${enriched.firstName} ${enriched.lastName}`,
+      entityId: saved.id,
+      note: `تسجيل الحاج: ${saved.firstName} ${saved.lastName}`,
     }).catch(() => {});
-    await recordActivityLog({
-      adminId: enriched.nationalId || enriched.id,
-      adminName: `${enriched.firstName} ${enriched.secondName || ''} ${enriched.lastName}`.replace(/\s+/g, ' ').trim(),
-      username: enriched.mobile || enriched.nationalId,
-      userRole: 'حاج (تسجيل جديد)',
-      category: 'بوابة الحاج والتسجيل',
-      action: 'تسجيل طلب التحاق جديد بالقافلة',
-      target: `الحاج: ${enriched.firstName} ${enriched.lastName} — الهوية: ${enriched.nationalId}`,
-      details: `الموسم: ${enriched.season} | الباقة: ${enriched.selectedPackage || 'غير محدد'} | رقم المرجع: #${enriched.registrationReference}`,
-    });
   };
 
   const handleUpdatePilgrim = async (updated: Pilgrim) => {
@@ -633,7 +627,8 @@ export default function App() {
       hajjYear: updated.hajjYear || '1448',
       season: updated.season || 'موسم حج 1448هـ',
     };
-    await updateDocument('pilgrims', enriched.id, enriched);
+    const saved = await updateAdminPilgrimApi(enriched.id, enriched);
+    setPilgrims((list) => list.map((p) => (p.id === saved.id ? saved : p)));
 
     const changes: string[] = [];
     if (prev && prev.status !== updated.status) {
@@ -772,16 +767,8 @@ export default function App() {
   };
 
   const handleDeletePilgrim = async (id: string) => {
-    const target = pilgrims.find(p => p.id === id);
-    await removeDocument('pilgrims', id);
-    await recordActivityLog({
-      ...getActorMeta(),
-      category: 'إدارة الحجاج',
-      severity: 'critical',
-      action: 'حذف نهائي لسجل حجز/حاج من النظام',
-      target: target ? `الحاج: ${target.firstName} ${target.lastName} (${target.nationalId})` : `معرف السجل: ${id}`,
-      details: target ? `الباقة: ${target.selectedPackage || '—'} | الجوال: ${target.mobile || '—'} | المرجع: #${target.registrationReference || '—'}` : undefined,
-    });
+    await deleteAdminPilgrimApi(id, { permanent: true });
+    setPilgrims((prev) => prev.filter((p) => p.id !== id));
   };
 
   const handleAddPackage = async (pkg: HajjPackage): Promise<boolean> => {
@@ -791,23 +778,20 @@ export default function App() {
       seasonId: pkgSeasonId,
       seasonYear: extractHijriYear(pkg.seasonYear || pkgSeasonId),
     };
-    const res = await setDocument('packages', enrichedPkg.id, enrichedPkg);
-    if (!res.confirmed) return false;
-    linkEntityToSeason({
-      seasonIdOrYear: pkgSeasonId,
-      entityType: 'package',
-      entityId: enrichedPkg.id,
-      note: `إضافة باقة: ${enrichedPkg.title}`,
-      actorName: getActorMeta().adminName,
-    }).catch(() => {});
-    await recordActivityLog({
-      ...getActorMeta(),
-      category: 'الباقات والإعلانات',
-      action: 'إضافة باقة حج/عمرة جديدة',
-      target: `${enrichedPkg.title} (${enrichedPkg.price})`,
-      details: `النوع: ${enrichedPkg.type} | المواصلات: ${enrichedPkg.transport}`,
-    });
-    return true;
+    try {
+      const saved = await createPackageApi(enrichedPkg);
+      setPackages((prev) => [saved, ...prev.filter((p) => p.id !== saved.id)]);
+      linkEntityToSeason({
+        seasonIdOrYear: pkgSeasonId,
+        entityType: 'package',
+        entityId: saved.id,
+        note: `إضافة باقة: ${saved.title}`,
+        actorName: getActorMeta().adminName,
+      }).catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const handleUpdatePackage = async (updated: HajjPackage): Promise<boolean> => {
@@ -818,56 +802,47 @@ export default function App() {
       seasonId: pkgSeasonId,
       seasonYear: extractHijriYear(updated.seasonYear || pkgSeasonId),
     };
-    const res = await updateDocument('packages', enrichedPkg.id, enrichedPkg);
-    if (!res.confirmed) return false;
-
-    if (prev?.image && enrichedPkg.image && prev.image !== enrichedPkg.image) {
-      const { unlinkAndCleanupMediaIfUnused } = await import('./lib/mediaManager');
-      unlinkAndCleanupMediaIfUnused(prev.mediaAssetId || prev.image, `packages/${enrichedPkg.id}`, pkgSeasonId).catch(() => {});
+    try {
+      const saved = await updatePackageApi(enrichedPkg.id, enrichedPkg);
+      setPackages((list) => list.map((p) => (p.id === saved.id ? saved : p)));
+      if (prev?.image && enrichedPkg.image && prev.image !== enrichedPkg.image) {
+        const { unlinkAndCleanupMediaIfUnused } = await import('./lib/mediaManager');
+        unlinkAndCleanupMediaIfUnused(prev.mediaAssetId || prev.image, `packages/${enrichedPkg.id}`, pkgSeasonId).catch(() => {});
+      }
+      linkEntityToSeason({
+        seasonIdOrYear: pkgSeasonId,
+        entityType: 'package',
+        entityId: enrichedPkg.id,
+        note: `تحديث باقة: ${enrichedPkg.title}`,
+        actorName: getActorMeta().adminName,
+      }).catch(() => {});
+      return true;
+    } catch {
+      return false;
     }
-    linkEntityToSeason({
-      seasonIdOrYear: pkgSeasonId,
-      entityType: 'package',
-      entityId: enrichedPkg.id,
-      note: `تحديث باقة: ${enrichedPkg.title}`,
-      actorName: getActorMeta().adminName,
-    }).catch(() => {});
-
-    await recordActivityLog({
-      ...getActorMeta(),
-      category: 'الباقات والإعلانات',
-      action: 'تعديل تفاصيل أو سعر باقة',
-      target: `${enrichedPkg.title} — السعر: ${enrichedPkg.price}`,
-      details: `النوع: ${enrichedPkg.type} | السكن بمكة: ${enrichedPkg.accommodationMakkah}`,
-    });
-    return true;
   };
 
   const handleDeletePackage = async (id: string): Promise<boolean> => {
     const pkg = packages.find((p) => p.id === id);
-    const ok = await removeDocument('packages', id);
-    if (!ok) return false;
-
-    const pkgSeasonId = normalizeSeasonId(pkg?.seasonId || pkg?.seasonYear || activeSeasonId);
-    if (pkg?.image) {
-      const { unlinkAndCleanupMediaIfUnused } = await import('./lib/mediaManager');
-      unlinkAndCleanupMediaIfUnused(pkg.mediaAssetId || pkg.image, `packages/${id}`, pkgSeasonId).catch(() => {});
+    try {
+      await deletePackageApi(id);
+      setPackages((prev) => prev.filter((p) => p.id !== id));
+      const pkgSeasonId = normalizeSeasonId(pkg?.seasonId || pkg?.seasonYear || activeSeasonId);
+      if (pkg?.image) {
+        const { unlinkAndCleanupMediaIfUnused } = await import('./lib/mediaManager');
+        unlinkAndCleanupMediaIfUnused(pkg.mediaAssetId || pkg.image, `packages/${id}`, pkgSeasonId).catch(() => {});
+      }
+      unlinkEntityFromSeason({
+        seasonIdOrYear: pkgSeasonId,
+        entityType: 'package',
+        entityId: id,
+        note: `حذف باقة: ${pkg?.title || id}`,
+        actorName: getActorMeta().adminName,
+      }).catch(() => {});
+      return true;
+    } catch {
+      return false;
     }
-    unlinkEntityFromSeason({
-      seasonIdOrYear: pkgSeasonId,
-      entityType: 'package',
-      entityId: id,
-      note: `حذف باقة: ${pkg?.title || id}`,
-      actorName: getActorMeta().adminName,
-    }).catch(() => {});
-
-    await recordActivityLog({
-      ...getActorMeta(),
-      category: 'الباقات والإعلانات',
-      action: 'حذف باقة من قائمة الباقات',
-      target: pkg ? pkg.title : id,
-    });
-    return true;
   };
 
   const handleAddAnnouncement = async (ann: Announcement): Promise<boolean> => {
@@ -877,23 +852,20 @@ export default function App() {
       seasonId: annSeasonId,
       seasonYear: extractHijriYear(ann.seasonYear || annSeasonId),
     };
-    const res = await setDocument('announcements', enrichedAnn.id, enrichedAnn);
-    if (!res.confirmed) return false;
-    linkEntityToSeason({
-      seasonIdOrYear: annSeasonId,
-      entityType: 'announcement',
-      entityId: enrichedAnn.id,
-      note: `نشر تعميم: ${enrichedAnn.title}`,
-      actorName: getActorMeta().adminName,
-    }).catch(() => {});
-    await recordActivityLog({
-      ...getActorMeta(),
-      category: 'الباقات والإعلانات',
-      action: `نشر إعلان أو درس جديد (${enrichedAnn.category})`,
-      target: enrichedAnn.title,
-      details: enrichedAnn.content.slice(0, 120),
-    });
-    return true;
+    try {
+      const saved = await createAnnouncementApi(enrichedAnn);
+      setAnnouncements((prev) => [saved, ...prev.filter((a) => a.id !== saved.id)]);
+      linkEntityToSeason({
+        seasonIdOrYear: annSeasonId,
+        entityType: 'announcement',
+        entityId: saved.id,
+        note: `نشر تعميم: ${saved.title}`,
+        actorName: getActorMeta().adminName,
+      }).catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const handleUpdateAnnouncement = async (updated: Announcement): Promise<boolean> => {
@@ -904,216 +876,74 @@ export default function App() {
       seasonId: annSeasonId,
       seasonYear: extractHijriYear(updated.seasonYear || annSeasonId),
     };
-    const res = await updateDocument('announcements', enrichedAnn.id, enrichedAnn);
-    if (!res.confirmed) return false;
-
-    if (prev?.imageUrl && prev.imageUrl !== enrichedAnn.imageUrl) {
-      const { unlinkAndCleanupMediaIfUnused } = await import('./lib/mediaManager');
-      unlinkAndCleanupMediaIfUnused(prev.imageAssetId || prev.imageUrl, `announcements/${enrichedAnn.id}`, annSeasonId).catch(() => {});
+    try {
+      const saved = await updateAnnouncementApi(enrichedAnn.id, enrichedAnn);
+      setAnnouncements((list) => list.map((a) => (a.id === saved.id ? saved : a)));
+      if (prev?.imageUrl && prev.imageUrl !== enrichedAnn.imageUrl) {
+        const { unlinkAndCleanupMediaIfUnused } = await import('./lib/mediaManager');
+        unlinkAndCleanupMediaIfUnused(prev.imageAssetId || prev.imageUrl, `announcements/${enrichedAnn.id}`, annSeasonId).catch(() => {});
+      }
+      if (prev?.videoUrl && prev.videoUrl !== enrichedAnn.videoUrl) {
+        const { unlinkAndCleanupMediaIfUnused } = await import('./lib/mediaManager');
+        unlinkAndCleanupMediaIfUnused(prev.videoAssetId || prev.videoUrl, `announcements/${enrichedAnn.id}`, annSeasonId).catch(() => {});
+      }
+      return true;
+    } catch {
+      return false;
     }
-    if (prev?.videoUrl && prev.videoUrl !== enrichedAnn.videoUrl) {
-      const { unlinkAndCleanupMediaIfUnused } = await import('./lib/mediaManager');
-      unlinkAndCleanupMediaIfUnused(prev.videoAssetId || prev.videoUrl, `announcements/${enrichedAnn.id}`, annSeasonId).catch(() => {});
-    }
-
-    await recordActivityLog({
-      ...getActorMeta(),
-      category: 'الباقات والإعلانات',
-      action: `تعديل إعلان أو درس (${enrichedAnn.category})`,
-      target: enrichedAnn.title,
-    });
-    return true;
   };
 
   const handleDeleteAnnouncement = async (id: string): Promise<boolean> => {
     const ann = announcements.find((a) => a.id === id);
-    const ok = await removeDocument('announcements', id);
-    if (!ok) return false;
-
-    const annSeasonId = normalizeSeasonId(ann?.seasonId || ann?.seasonYear || activeSeasonId);
-    if (ann?.imageUrl || ann?.videoUrl) {
-      const { unlinkAndCleanupMediaIfUnused } = await import('./lib/mediaManager');
-      if (ann.imageUrl) unlinkAndCleanupMediaIfUnused(ann.imageAssetId || ann.imageUrl, `announcements/${id}`, annSeasonId).catch(() => {});
-      if (ann.videoUrl) unlinkAndCleanupMediaIfUnused(ann.videoAssetId || ann.videoUrl, `announcements/${id}`, annSeasonId).catch(() => {});
+    try {
+      await deleteAnnouncementApi(id);
+      setAnnouncements((prev) => prev.filter((a) => a.id !== id));
+      const annSeasonId = normalizeSeasonId(ann?.seasonId || ann?.seasonYear || activeSeasonId);
+      if (ann?.imageUrl || ann?.videoUrl) {
+        const { unlinkAndCleanupMediaIfUnused } = await import('./lib/mediaManager');
+        if (ann.imageUrl) unlinkAndCleanupMediaIfUnused(ann.imageAssetId || ann.imageUrl, `announcements/${id}`, annSeasonId).catch(() => {});
+        if (ann.videoUrl) unlinkAndCleanupMediaIfUnused(ann.videoAssetId || ann.videoUrl, `announcements/${id}`, annSeasonId).catch(() => {});
+      }
+      unlinkEntityFromSeason({
+        seasonIdOrYear: annSeasonId,
+        entityType: 'announcement',
+        entityId: id,
+        note: `حذف تعميم: ${ann?.title || id}`,
+        actorName: getActorMeta().adminName,
+      }).catch(() => {});
+      return true;
+    } catch {
+      return false;
     }
-    unlinkEntityFromSeason({
-      seasonIdOrYear: annSeasonId,
-      entityType: 'announcement',
-      entityId: id,
-      note: `حذف تعميم: ${ann?.title || id}`,
-      actorName: getActorMeta().adminName,
-    }).catch(() => {});
-
-    await recordActivityLog({
-      ...getActorMeta(),
-      category: 'الباقات والإعلانات',
-      action: 'حذف إعلان أو درس',
-      target: ann ? ann.title : id,
-    });
-    return true;
   };
 
   const handleAddAdminUser = async (user: AdminUser) => {
-    const cleanUsername = normalizeAdminKey(user.username);
-    const cleanName = (user.fullName || '').trim().replace(/\s+/g, ' ');
-
-    // Check against both Firestore and local state (with Firestore first) to guarantee zero duplicates
-    const currentDbAdmins = await getDocuments<AdminUser>('adminUsers', { bypassCache: true });
-    const allKnown = [...currentDbAdmins, ...adminUsers];
-    const duplicate = allKnown.find(
-      (existing) =>
-        normalizeAdminKey(existing.username) === cleanUsername ||
-        (isMasterAdminAlias(cleanUsername) && isMasterAdminAlias(existing.username)) ||
-        existing.fullName.trim().replace(/\s+/g, ' ').toLowerCase() === cleanName.toLowerCase()
-    );
-
-    if (duplicate) {
-      // Do not create a second user document; update the existing one instead
-      const merged: AdminUser = {
-        ...duplicate,
-        ...user,
-        id: duplicate.id,
-        username: duplicate.username,
-        fullName: cleanName || duplicate.fullName,
-      };
-      await updateDocument('adminUsers', duplicate.id, merged, { forceWrite: true });
-      return;
-    }
-
-    const sanitizedUser: AdminUser = {
-      ...user,
-      username: cleanUsername,
-      fullName: cleanName,
-    };
-
-    await setDocument('adminUsers', sanitizedUser.id, sanitizedUser, { forceWrite: true });
-    await recordActivityLog({
-      ...getActorMeta(),
-      category: 'المشرفين والإعدادات',
-      action: 'إنشاء حساب مشرف إداري جديد',
-      target: `${sanitizedUser.fullName} (${sanitizedUser.username})`,
-      details: `الدور الوظيفي: ${sanitizedUser.role}`,
-    });
+    const saved = await createStaffUserApi(user);
+    setAdminUsers((prev) => [saved, ...prev.filter((u) => u.id !== saved.id)]);
   };
 
   const handleUpdateAdminUser = async (updated: AdminUser) => {
-    const cleanUsername = normalizeAdminKey(updated.username);
-    const cleanLocal = cleanUsername.split('@')[0] || '';
-    const cleanName = (updated.fullName || '').trim().replace(/\s+/g, ' ');
-
-    const currentDbAdmins = await getDocuments<AdminUser>('adminUsers', { bypassCache: true });
-
-    const sanitizedUpdate: AdminUser = {
-      ...updated,
-      username: cleanUsername || updated.username,
-      fullName: cleanName || updated.fullName,
-    };
-
-    // Always forceWrite so PIN and permission updates immediately persist to Firestore
-    await updateDocument('adminUsers', sanitizedUpdate.id, sanitizedUpdate, { forceWrite: true });
-
-    // Also sync PIN if there is any other record in Firestore belonging to the same user / Master Admin alias
-    const isMasterTarget =
-      sanitizedUpdate.id === 'usr-1' ||
-      isMasterAdminAlias(cleanUsername) ||
-      cleanLocal === 'admin' ||
-      cleanLocal === 'alahsaey' ||
-      cleanLocal === 'alqaemhajj313';
-
-    for (const dbDoc of currentDbAdmins) {
-      if (!dbDoc || dbDoc.id === sanitizedUpdate.id) continue;
-      const dbNorm = normalizeAdminKey(dbDoc.username);
-      const dbLocal = dbNorm.split('@')[0] || '';
-      const isSameUserOrMaster =
-        dbNorm === cleanUsername ||
-        (cleanLocal && dbLocal === cleanLocal) ||
-        (isMasterTarget &&
-          (dbDoc.id === 'usr-1' ||
-            isMasterAdminAlias(dbNorm) ||
-            dbLocal === 'admin' ||
-            dbLocal === 'alahsaey' ||
-            dbLocal === 'alqaemhajj313'));
-      if (isSameUserOrMaster && dbDoc.pin !== sanitizedUpdate.pin) {
-        await updateDocument(
-          'adminUsers',
-          dbDoc.id,
-          { ...dbDoc, pin: sanitizedUpdate.pin },
-          { forceWrite: true }
-        );
-      }
-    }
-
+    const saved = await updateStaffUserApi(updated.id, updated);
     setAdminUsers((prev) => {
-      const exists = prev.some((u) => u.id === sanitizedUpdate.id);
-      if (!exists) return [sanitizedUpdate, ...prev];
-      return prev.map((u) => {
-        if (u.id === sanitizedUpdate.id) return sanitizedUpdate;
-        const uNorm = normalizeAdminKey(u.username);
-        const uLocal = uNorm.split('@')[0] || '';
-        if (
-          uNorm === cleanUsername ||
-          (cleanLocal && uLocal === cleanLocal) ||
-          (isMasterTarget && (u.id === 'usr-1' || isMasterAdminAlias(uNorm) || uLocal === 'admin'))
-        ) {
-          return { ...u, pin: sanitizedUpdate.pin };
-        }
-        return u;
-      });
-    });
-
-    await recordActivityLog({
-      ...getActorMeta(),
-      category: 'المشرفين والإعدادات',
-      action: 'تعديل بيانات أو صلاحيات مشرف',
-      target: `${sanitizedUpdate.fullName} (${sanitizedUpdate.username})`,
-      details: `الدور الوظيفي: ${sanitizedUpdate.role}`,
+      const exists = prev.some((u) => u.id === saved.id);
+      if (!exists) return [saved, ...prev];
+      return prev.map((u) => (u.id === saved.id ? saved : u));
     });
   };
 
   const handleDeleteAdminUser = async (id: string) => {
-    const targetUser = adminUsers.find((u) => u.id === id);
-    await removeDocument('adminUsers', id);
-    await recordActivityLog({
-      ...getActorMeta(),
-      category: 'المشرفين والإعدادات',
-      action: 'حذف حساب مشرف من النظام',
-      target: targetUser ? `${targetUser.fullName} (${targetUser.username})` : id,
-    });
+    await deleteStaffUserApi(id);
+    setAdminUsers((prev) => prev.filter((u) => u.id !== id));
   };
 
   const handleUpdateSettings = async (settings: CampaignSettings): Promise<boolean> => {
-    const res = await setDocument('settings', 'campaign', settings);
-    if (res.confirmed) {
-      setCampaignSettings(settings);
-      await recordActivityLog({
-        ...getActorMeta(),
-        category: 'المشرفين والإعدادات',
-        action: 'تحديث إعدادات القافلة ونصوص الواجهة الرئيسية',
-        target: `هاتف التواصل: ${settings.phone} | العنوان: ${settings.address}`,
-      });
-      return true;
-    }
-    // If client SDK write failed due to quota/network, attempt verified admin REST write via /api/settings/campaign
     try {
-      const fbToken = await auth.currentUser?.getIdToken().catch(() => '');
-      const sessToken = fbToken || (typeof window !== 'undefined' ? window.localStorage.getItem('qaem_admin_session_token') || '' : '');
-      const resp = await fetchWithTimeout('/api/settings/campaign', {
-        method: 'PUT',
-        timeoutMs: 8000,
-        headers: {
-          'Content-Type': 'application/json',
-          ...(sessToken ? { Authorization: `Bearer ${sessToken}` } : {}),
-        },
-        body: JSON.stringify({ data: settings }),
-      });
-      if (resp.ok) {
-        setCampaignSettings(settings);
-        return true;
-      }
+      const saved = await updateCampaignSettingsApi(settings);
+      setCampaignSettings(saved || settings);
+      return true;
     } catch {
-      // fall through
+      return false;
     }
-    return false;
   };
 
   const handleAuthGateSuccess = (
@@ -1156,6 +986,17 @@ export default function App() {
     superAdmin2faVerifiedRef.current = false;
     setPendingSuperAdmin2FA(null);
     try {
+      const storedToken =
+        typeof window !== 'undefined'
+          ? window.localStorage.getItem('qaem_admin_session_token') || ''
+          : '';
+      if (storedToken) {
+        await fetch(resolveApiUrl('/api/auth/staff/logout'), {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${storedToken}` },
+        }).catch(() => {});
+        window.localStorage.removeItem('qaem_admin_session_token');
+      }
       await auth.signOut();
     } catch (e) {
       console.error('Logout error:', e);
@@ -1170,7 +1011,10 @@ export default function App() {
     window.history.replaceState({ appView: 'home', loggedOut: true }, '', window.location.pathname);
   };
 
-  const pilgrimStatsBreakdown = calculatePilgrimStatsBreakdown(pilgrims, campaignSettings);
+  const pilgrimStatsBreakdown = useMemo(
+    () => calculatePilgrimStatsBreakdown(pilgrims, campaignSettings),
+    [pilgrims, campaignSettings]
+  );
 
   if (loading) {
     return (
@@ -1254,90 +1098,99 @@ export default function App() {
             onSelectPackageForRegistration={(pkgTitle) => setSelectedPackageForReg(pkgTitle)}
           />
         )}
-        {currentView === 'register' && (
-          <RegistrationForm
-            onAddPilgrim={handleAddPilgrim}
-            onSuccessNavigate={() => setCurrentView('portal')}
-            selectedPackage={selectedPackageForReg}
-            onSelectPackage={(pkgTitle) => setSelectedPackageForReg(pkgTitle)}
-            onNavigateToPackages={() => setCurrentView('packages')}
-            packages={packages}
-            campaignSettings={campaignSettings}
-            pilgrims={pilgrims}
-            dynamicForms={dynamicForms}
-          />
-        )}
-        {currentView === 'portal' && (
-          <PilgrimPortal
-            pilgrims={pilgrims}
-            packages={packages}
-            announcements={announcements}
-            campaignSettings={campaignSettings}
-          />
-        )}
-        {currentView === 'packages' && (
-          <PackagesView
-            setCurrentView={setCurrentView}
-            packages={packages}
-            pilgrims={pilgrims}
-            onSelectPackageForRegistration={(pkgTitle) => setSelectedPackageForReg(pkgTitle)}
-            externalHighlightedPkgId={highlightedPackageId}
-          />
-        )}
-        {currentView === 'guide' && (
-          <GuideView
-            campaignSettings={campaignSettings}
-            initialTab={guideSubTab}
-            onNavigateToPortal={() => setCurrentView('portal')}
-          />
-        )}
-        {currentView === 'ai-advisor' && (
-          <AiAdvisor
-            announcements={announcements}
-            packages={packages}
-            pilgrims={pilgrims}
-            campaignSettings={campaignSettings}
-          />
-        )}
-        {currentView === 'contact' && <ContactView campaignSettings={campaignSettings} />}
-        {currentView === 'admin' && (
-          <AdminDashboard
-            pilgrims={pilgrims}
-            packages={packages}
-            announcements={announcements}
-            notifications={notifications}
-            seasons={seasons}
-            dynamicForms={dynamicForms}
-            adminUsers={adminUsers}
-            feedback={feedback}
-            currentAdminUser={currentAdminUser}
-            campaignSettings={campaignSettings}
-            onAddPilgrim={handleAddPilgrim}
-            onUpdatePilgrim={handleUpdatePilgrim}
-            onDeletePilgrim={handleDeletePilgrim}
-            onAddPackage={handleAddPackage}
-            onUpdatePackage={handleUpdatePackage}
-            onDeletePackage={handleDeletePackage}
-            onAddAnnouncement={handleAddAnnouncement}
-            onUpdateAnnouncement={handleUpdateAnnouncement}
-            onDeleteAnnouncement={handleDeleteAnnouncement}
-            onAddAdminUser={handleAddAdminUser}
-            onUpdateAdminUser={handleUpdateAdminUser}
-            onDeleteAdminUser={handleDeleteAdminUser}
-            onUpdateCampaignSettings={handleUpdateSettings}
-            adminLoggedIn={adminLoggedIn}
-            setAdminLoggedIn={setAdminLoggedIn}
-            setCurrentAdminUser={setCurrentAdminUser}
-            pendingSuperAdmin2FA={pendingSuperAdmin2FA}
-            authGateNotice={authGateNotice}
-            onClearAuthGateNotice={() => setAuthGateNotice('')}
-            onCancelPendingSuperAdmin2FA={handleCancelPendingSuperAdmin2FA}
-            onAuthGateSuccess={handleAuthGateSuccess}
-            externalActiveTab={adminSubTab}
-            onActiveTabChange={(tab) => setAdminSubTab(tab)}
-            onRefreshData={refreshAllData}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="min-h-[60vh] flex flex-col items-center justify-center gap-3 px-4" dir="rtl">
+              <div className="w-10 h-10 border-4 border-amber-600 dark:border-amber-500 border-t-transparent rounded-full animate-spin" />
+              <p className="text-xs font-bold text-slate-600 dark:text-slate-400">جاري تحميل القسم...</p>
+            </div>
+          }
+        >
+          {currentView === 'register' && (
+            <RegistrationForm
+              onAddPilgrim={handlePublicRegisterPilgrim}
+              onSuccessNavigate={() => setCurrentView('portal')}
+              selectedPackage={selectedPackageForReg}
+              onSelectPackage={(pkgTitle) => setSelectedPackageForReg(pkgTitle)}
+              onNavigateToPackages={() => setCurrentView('packages')}
+              packages={packages}
+              campaignSettings={campaignSettings}
+              pilgrims={pilgrims}
+              dynamicForms={dynamicForms}
+            />
+          )}
+          {currentView === 'portal' && (
+            <PilgrimPortal
+              pilgrims={pilgrims}
+              packages={packages}
+              announcements={announcements}
+              campaignSettings={campaignSettings}
+            />
+          )}
+          {currentView === 'packages' && (
+            <PackagesView
+              setCurrentView={setCurrentView}
+              packages={packages}
+              pilgrims={pilgrims}
+              onSelectPackageForRegistration={(pkgTitle) => setSelectedPackageForReg(pkgTitle)}
+              externalHighlightedPkgId={highlightedPackageId}
+            />
+          )}
+          {currentView === 'guide' && (
+            <GuideView
+              campaignSettings={campaignSettings}
+              initialTab={guideSubTab}
+              onNavigateToPortal={() => setCurrentView('portal')}
+            />
+          )}
+          {currentView === 'ai-advisor' && (
+            <AiAdvisor
+              announcements={announcements}
+              packages={packages}
+              pilgrims={pilgrims}
+              campaignSettings={campaignSettings}
+            />
+          )}
+          {currentView === 'contact' && <ContactView campaignSettings={campaignSettings} />}
+          {currentView === 'admin' && (
+            <AdminDashboard
+              pilgrims={pilgrims}
+              packages={packages}
+              announcements={announcements}
+              notifications={notifications}
+              seasons={seasons}
+              dynamicForms={dynamicForms}
+              adminUsers={adminUsers}
+              feedback={feedback}
+              currentAdminUser={currentAdminUser}
+              campaignSettings={campaignSettings}
+              onAddPilgrim={handleAddPilgrim}
+              onUpdatePilgrim={handleUpdatePilgrim}
+              onDeletePilgrim={handleDeletePilgrim}
+              onAddPackage={handleAddPackage}
+              onUpdatePackage={handleUpdatePackage}
+              onDeletePackage={handleDeletePackage}
+              onAddAnnouncement={handleAddAnnouncement}
+              onUpdateAnnouncement={handleUpdateAnnouncement}
+              onDeleteAnnouncement={handleDeleteAnnouncement}
+              onAddAdminUser={handleAddAdminUser}
+              onUpdateAdminUser={handleUpdateAdminUser}
+              onDeleteAdminUser={handleDeleteAdminUser}
+              onUpdateCampaignSettings={handleUpdateSettings}
+              adminLoggedIn={adminLoggedIn}
+              setAdminLoggedIn={setAdminLoggedIn}
+              setCurrentAdminUser={setCurrentAdminUser}
+              pendingSuperAdmin2FA={pendingSuperAdmin2FA}
+              authGateNotice={authGateNotice}
+              onClearAuthGateNotice={() => setAuthGateNotice('')}
+              onCancelPendingSuperAdmin2FA={handleCancelPendingSuperAdmin2FA}
+              onAuthGateSuccess={handleAuthGateSuccess}
+              externalActiveTab={adminSubTab}
+              onActiveTabChange={(tab) => setAdminSubTab(tab)}
+              onRefreshData={refreshAllData}
+            />
+          )}
+        </Suspense>
 
         <PWAInstallButton variant="floating" />
       </main>

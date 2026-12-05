@@ -1,11 +1,23 @@
-import { getDocument, getDocuments, recordActivityLog, removeDocument, setDocument } from '../lib/db';
 import { safeStorage } from './safeStorage';
+import { resolveApiUrl, SERVER_API_REQUIRED_ERROR } from '../lib/apiClient';
+
+function getLockoutAdminHeaders(): Record<string, string> | null {
+  try {
+    const token = (safeStorage.getItem('qaem_admin_session_token') || '').trim();
+    if (!token) return null;
+    return {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Brute-Force Login Protection & Lockout Manager
- * Enforces strict 15-minute lockout after 5 consecutive failed password or 2FA attempts.
- * Persists lockout state in Firestore (`auth_lockouts`) with localStorage mirror so
- * refreshing the page or switching browsers cannot bypass the lockout.
+ * Authoritative lockout enforcement lives on the server (`/api/auth/staff/login` & `/totp/verify`),
+ * with local storage UI mirror for countdown display.
  */
 
 export const MAX_FAILED_AUTH_ATTEMPTS = 5;
@@ -49,31 +61,6 @@ function writeLocalLockout(docId: string, record: AuthLockoutRecord | null) {
   }
 }
 
-function mergeLockoutRecords(
-  remote: AuthLockoutRecord | null,
-  local: AuthLockoutRecord | null
-): AuthLockoutRecord | null {
-  if (!remote && !local) return null;
-  if (!remote) return local;
-  if (!local) return remote;
-
-  const now = Date.now();
-  const remoteActiveLock = (remote.lockedUntil || 0) > now ? remote.lockedUntil : 0;
-  const localActiveLock = (local.lockedUntil || 0) > now ? local.lockedUntil : 0;
-
-  return {
-    id: remote.id || local.id,
-    identifier: remote.identifier || local.identifier,
-    failedAttempts: Math.max(remote.failedAttempts || 0, local.failedAttempts || 0),
-    lockedUntil: Math.max(remoteActiveLock, localActiveLock),
-    lastAttemptAt:
-      (remote.lastAttemptAt || '') >= (local.lastAttemptAt || '')
-        ? remote.lastAttemptAt
-        : local.lastAttemptAt,
-    lastReason: remote.lastReason || local.lastReason,
-  };
-}
-
 function computeLockoutStatus(record: AuthLockoutRecord | null): LockoutStatusResult {
   const now = Date.now();
   if (!record) {
@@ -87,7 +74,6 @@ function computeLockoutStatus(record: AuthLockoutRecord | null): LockoutStatusRe
     };
   }
 
-  // If lockout has expired, treat as unlocked and reset attempts
   if (record.lockedUntil > 0 && record.lockedUntil <= now) {
     return {
       isLocked: false,
@@ -123,38 +109,46 @@ function computeLockoutStatus(record: AuthLockoutRecord | null): LockoutStatusRe
 }
 
 /**
- * Checks whether an email/identifier is currently locked out (checks both Firestore and local cache).
+ * Checks whether an email/identifier is currently locked out (authoritatively via server API).
  */
 export async function checkAuthLockout(identifier: string): Promise<LockoutStatusResult> {
   const docId = normalizeLockoutKey(identifier);
   const local = readLocalLockout(docId);
 
-  let remote: AuthLockoutRecord | null = null;
-  try {
-    remote = await getDocument<AuthLockoutRecord>('auth_lockouts', docId, { bypassCache: true });
-  } catch {
-    // fallback to local if offline
+  if (typeof fetch === 'function') {
+    try {
+      const res = await fetch(
+        resolveApiUrl(`/api/auth/staff/lockout-status?identifier=${encodeURIComponent(identifier)}`)
+      );
+      if (res.ok) {
+        const json = (await res.json()) as { status?: LockoutStatusResult };
+        if (json.status) {
+          if (!json.status.isLocked && json.status.failedAttempts === 0) {
+            writeLocalLockout(docId, null);
+          }
+          return json.status;
+        }
+      }
+    } catch {
+      // fall back to local UI mirror only
+    }
   }
 
-  const merged = mergeLockoutRecords(remote, local);
-  const status = computeLockoutStatus(merged);
-
-  // Clean up expired lockout record automatically
-  if (merged && merged.lockedUntil > 0 && merged.lockedUntil <= Date.now()) {
+  const status = computeLockoutStatus(local);
+  if (local && local.lockedUntil > 0 && local.lockedUntil <= Date.now()) {
     writeLocalLockout(docId, null);
-    removeDocument('auth_lockouts', docId).catch(() => {});
   }
-
   return status;
 }
 
 /**
- * Records a failed login or 2FA attempt. Locks the identifier for 15 minutes on the 5th consecutive failure.
+ * Updates local lockout UI mirror if invoked client-side; authoritative server lockout is tracked
+ * directly in `/api/auth/staff/login`, `/totp/verify`, and `/google-login`.
  */
 export async function recordFailedAuthAttempt(
   identifier: string,
   reason: 'password' | 'totp',
-  meta?: { fullName?: string; role?: string }
+  _meta?: { fullName?: string; role?: string }
 ): Promise<LockoutStatusResult> {
   const cleanId = (identifier || '').trim().toLowerCase() || 'unknown';
   const docId = normalizeLockoutKey(cleanId);
@@ -179,66 +173,58 @@ export async function recordFailedAuthAttempt(
   };
 
   writeLocalLockout(docId, record);
-  setDocument('auth_lockouts', docId, record, { forceWrite: true }).catch(() => {});
-
-  const reasonLabel = reason === 'totp' ? 'رمز التحقق بخطوتين (2FA)' : 'كلمة المرور';
-
-  if (shouldLock) {
-    await recordActivityLog({
-      adminId: docId,
-      adminName: meta?.fullName || cleanId,
-      username: cleanId,
-      userRole: meta?.role || 'حماية الدخول',
-      category: 'الأمان والمصادقة',
-      action: `حظر مؤقت لمدة 15 دقيقة بعد ${MAX_FAILED_AUTH_ATTEMPTS} محاولات فاشلة متتالية (${reasonLabel})`,
-      target: `الحساب: ${cleanId}`,
-      details: `تم تعليق محاولات تسجيل الدخول لمدة 15 دقيقة تلقائياً لحماية النظام من التخمين.`,
-    });
-  } else {
-    await recordActivityLog({
-      adminId: docId,
-      adminName: meta?.fullName || cleanId,
-      username: cleanId,
-      userRole: meta?.role || 'محاولة دخول فاشلة',
-      category: 'الأمان والمصادقة',
-      action: `محاولة دخول فاشلة #${nextAttempts} من ${MAX_FAILED_AUTH_ATTEMPTS} (${reasonLabel} غير صحيح)`,
-      target: `الحساب: ${cleanId}`,
-      details: `المحاولات المتبقية قبل الحظر المؤقت: ${Math.max(0, MAX_FAILED_AUTH_ATTEMPTS - nextAttempts)}`,
-    });
-  }
-
   return computeLockoutStatus(record);
 }
 
 /**
- * Clears failed attempts and lifts lockout for an identifier (called on successful auth or Super Admin unlock).
+ * Clears failed attempts and lifts lockout for an identifier strictly via Server Admin API.
  */
 export async function clearAuthLockout(identifier: string): Promise<void> {
   const docId = normalizeLockoutKey(identifier);
   writeLocalLockout(docId, null);
-  try {
-    await removeDocument('auth_lockouts', docId);
-  } catch {
-    // non-blocking
+
+  const adminHeaders = getLockoutAdminHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+
+  const res = await fetch(
+    resolveApiUrl(`/api/auth/staff/lockouts/${encodeURIComponent(identifier)}`),
+    {
+      method: 'DELETE',
+      headers: adminHeaders,
+    }
+  ).catch(() => null);
+
+  if (!res) {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  if (!res.ok && (res.status === 401 || res.status === 403)) {
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'غير مصرح بفك حظر الحسابات.');
   }
 }
 
 /**
- * Lists all active (unexpired) lockouts for Super Admin visibility in Staff Management.
+ * Lists all active (unexpired) lockouts for General Admin visibility in Staff Management.
  */
 export async function listActiveAuthLockouts(): Promise<AuthLockoutRecord[]> {
+  const adminHeaders = getLockoutAdminHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') return [];
+
   try {
-    const all = await getDocuments<AuthLockoutRecord>('auth_lockouts', { bypassCache: true });
-    const now = Date.now();
-    return all.filter((r) => (r.lockedUntil || 0) > now);
+    const res = await fetch(resolveApiUrl('/api/auth/staff/lockouts'), {
+      method: 'GET',
+      headers: adminHeaders,
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as { lockouts?: AuthLockoutRecord[] };
+    return Array.isArray(json.lockouts) ? json.lockouts : [];
   } catch {
     return [];
   }
 }
 
-/**
- * Formats remaining seconds as MM:SS for lockout countdown banners.
- */
 export function formatCountdownMMSS(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds));
   const mins = Math.floor(safe / 60);

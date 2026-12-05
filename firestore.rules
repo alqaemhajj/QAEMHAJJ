@@ -197,27 +197,32 @@ service cloud.firestore {
 
     // ADVISOR KNOWLEDGE BASE COLLECTION (مرشد القائم الذكي — بنك المعلومات وقاعدة المعرفة)
     match /advisor_knowledge/{itemId} {
-      allow read: if true;
-      allow create, update: if isValidId(itemId) &&
+      allow read: if (
+        resource.data.classification in ['Public', 'Approved'] &&
+        resource.data.isApprovedForAdvisor == true &&
+        resource.data.isPublicVisible == true
+      ) || request.auth != null;
+      allow create, update: if request.auth != null && isValidId(itemId) &&
         request.resource.data.title is string &&
         request.resource.data.title.size() > 0 &&
         request.resource.data.title.size() <= 300 &&
         request.resource.data.content is string &&
         request.resource.data.content.size() > 0 &&
-        request.resource.data.content.size() <= 15000;
-      allow delete: if isValidId(itemId);
+        request.resource.data.content.size() <= 15000 &&
+        request.resource.data.classification in ['Public', 'Approved', 'Admin Only', 'Confidential'];
+      allow delete: if request.auth != null && isValidId(itemId);
     }
 
     // ADVISOR INQUIRIES LOGS COLLECTION (سجل أسئلة مرشد القائم الذكي)
     match /advisor_inquiries/{inquiryId} {
-      allow read: if true;
-      allow create, update: if isValidId(inquiryId) &&
+      allow read: if request.auth != null;
+      allow create: if isValidId(inquiryId) &&
         request.resource.data.question is string &&
         request.resource.data.question.size() > 0 &&
         request.resource.data.question.size() <= 1200 &&
         request.resource.data.answer is string &&
         request.resource.data.answer.size() <= 5000;
-      allow delete: if isValidId(inquiryId);
+      allow update, delete: if request.auth != null && isValidId(inquiryId);
     }
 
     // MANASIK GUIDE STAGES & RITUALS COLLECTION (دليل المناسك التفاعلي الديناميكي)
@@ -339,6 +344,8 @@ service cloud.firestore {
         data.pilgrimName is string &&
         data.pilgrimName.size() > 0 &&
         data.pilgrimName.size() <= 200 &&
+        data.pilgrimNationalId is string &&
+        data.pilgrimNationalId.size() <= 40 &&
         data.categoryName is string &&
         data.categoryName.size() > 0 &&
         data.categoryName.size() <= 150 &&
@@ -350,19 +357,21 @@ service cloud.firestore {
         data.description.size() <= 5000 &&
         data.priority in ['عاجل', 'مرتفع', 'متوسط', 'منخفض'] &&
         data.status in ['جديد', 'تم الاستلام', 'قيد المعالجة', 'بانتظار معلومات من الحاج', 'محول إلى قسم آخر', 'تم الحل', 'مغلق'] &&
-        data.department is string &&
-        data.department.size() > 0 &&
-        data.department.size() <= 120 &&
+        data.department in ['مركز خدمة الحجاج', 'الإدارة العامة', 'الإشراف المكتبي', 'الإشراف المالي', 'مسؤول الطيران', 'مسؤول النقل والحافلات', 'مسؤول السكن', 'الإشراف الديني', 'الإشراف الثقافي'] &&
         (!('messages' in data) || (data.messages is list && data.messages.size() <= 300)) &&
         (!('transferHistory' in data) || (data.transferHistory is list && data.transferHistory.size() <= 50)) &&
+        (!('editHistory' in data) || (data.editHistory is list && data.editHistory.size() <= 100)) &&
         (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20)) &&
+        (!('reopenCount' in data) || (data.reopenCount is number && data.reopenCount >= 0 && data.reopenCount <= 50)) &&
+        (!('version' in data) || (data.version is number && data.version >= 1)) &&
         (!('serviceRating' in data) || (data.serviceRating is number && data.serviceRating >= 1 && data.serviceRating <= 5));
     }
 
     match /crm_tickets/{ticketId} {
       allow read: if true;
       allow create, update: if isValidId(ticketId) && isValidCrmTicket(request.resource.data);
-      allow delete: if isValidId(ticketId);
+      // CRM tickets are auditable records and must be closed rather than hard-deleted
+      allow delete: if false;
     }
 
     // OPERATIONAL GROUPS COLLECTION (إدارة المجموعات والتفويج)
@@ -398,6 +407,7 @@ service cloud.firestore {
         data.seasonYear is string &&
         data.seasonYear.size() > 0 &&
         data.seasonYear.size() <= 12 &&
+        (!('capacity' in data) || (data.capacity is number && data.capacity >= 1 && data.capacity <= 600)) &&
         (!('passengers' in data) || data.passengers is map);
     }
 
@@ -445,17 +455,18 @@ service cloud.firestore {
       allow delete: if isValidId(hotelId);
     }
 
-    // ALLOCATION CONCURRENCY LOCKS COLLECTION (منع تعارض المقاعد والغرف المتزامن)
+    // ALLOCATION CONCURRENCY LOCKS COLLECTION (منع تعارض المقاعد والغرف والرحلات والمجموعات المتزامن)
     function isValidAllocationLock(data) {
-      return data.resourceType in ['bus_seat', 'flight_seat', 'hotel_room'] &&
+      return data.resourceType in ['bus_seat', 'bus_pool', 'flight_seat', 'flight_ticket', 'hotel_room', 'group_pool'] &&
         data.resourceKey is string &&
         data.resourceKey.size() > 0 &&
         data.resourceKey.size() <= 160 &&
         data.holderPilgrimIds is list &&
-        data.holderPilgrimIds.size() <= 100 &&
+        data.holderPilgrimIds.size() <= 500 &&
+        (!('holderStays' in data) || data.holderStays is map) &&
         data.capacity is number &&
         data.capacity >= 1 &&
-        data.capacity <= 100;
+        data.capacity <= 500;
     }
 
     match /allocation_locks/{lockId} {

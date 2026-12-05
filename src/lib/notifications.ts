@@ -1,19 +1,23 @@
-import {
-  writeBatch,
-  doc,
-  collection,
-  increment,
-  serverTimestamp,
-} from 'firebase/firestore';
-import { db } from './firebase';
-import {
-  NotificationItem,
-  PilgrimNotification,
-  Pilgrim,
-  NotificationTargetType,
-} from '../types';
-import { setDocument, updateDocument, recordActivityLog } from './db';
-import { sanitizePublicBroadcastText } from '../utils/pilgrimPortalEngine';
+import { NotificationItem, Pilgrim, NotificationTargetType } from '../types';
+import { resolveApiUrl, SERVER_API_REQUIRED_ERROR } from './apiClient';
+import { safeStorage } from '../utils/safeStorage';
+
+function getNotificationAdminHeaders(idempotencyKey?: string): Record<string, string> | null {
+  try {
+    const token = (safeStorage.getItem('qaem_admin_session_token') || '').trim();
+    if (!token) return null;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+    if (idempotencyKey) {
+      headers['X-Idempotency-Key'] = idempotencyKey;
+    }
+    return headers;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Filter active pilgrims matching a specific notification target criteria.
@@ -23,7 +27,6 @@ export function resolveTargetPilgrims(
   targetValue: string | undefined,
   pilgrims: Pilgrim[]
 ): Pilgrim[] {
-  // Only target active, non-excluded pilgrims
   const activePilgrims = pilgrims.filter(
     (p) =>
       !p.isDeleted &&
@@ -89,243 +92,116 @@ export function resolveTargetPilgrims(
 }
 
 /**
- * Dispatches an instant notification or registers a scheduled notification in Firestore.
- * Handles recipient record fan-out in safe batches of 400 to comply with Firestore limits.
+ * Dispatches an instant notification or schedules a notification strictly via Express server API.
  */
 export async function createAndDispatchNotification(
   notification: Omit<NotificationItem, 'stats' | 'status'> & {
     stats?: Partial<NotificationItem['stats']>;
     status?: NotificationItem['status'];
   },
-  pilgrims: Pilgrim[]
+  _pilgrims: Pilgrim[]
 ): Promise<{ success: boolean; targetCount: number; error?: string }> {
-  try {
-    const recipients = resolveTargetPilgrims(
-      notification.targetType,
-      notification.targetValue,
-      pilgrims
-    );
-
-    const isInstant =
-      notification.deliveryType === 'instant' ||
-      !notification.scheduledAt ||
-      new Date(notification.scheduledAt).getTime() <= Date.now() + 60000; // within 1 minute
-
-    const initialStatus: NotificationItem['status'] = isInstant
-      ? 'sent'
-      : 'scheduled';
-
-    const isGeneralBroadcast = notification.targetType !== 'individual';
-    const safeTitle = isGeneralBroadcast
-      ? sanitizePublicBroadcastText(notification.title)
-      : notification.title;
-    const safeBody = isGeneralBroadcast
-      ? sanitizePublicBroadcastText(notification.body)
-      : notification.body;
-
-    const fullNotification: NotificationItem = {
-      ...notification,
-      title: safeTitle,
-      body: safeBody,
-      status: initialStatus,
-      sentAt: isInstant ? new Date().toISOString() : undefined,
-      stats: {
-        targetCount: recipients.length,
-        sentCount: isInstant ? recipients.length : 0,
-        readCount: 0,
-        failureCount: 0,
-        ...(notification.stats || {}),
-      },
-    };
-
-    // 1. Save master notification record
-    await setDocument('notifications', fullNotification.id, fullNotification);
-
-    // 2. If instant, fan out to each recipient's inbox in batches
-    if (isInstant && recipients.length > 0) {
-      const BATCH_SIZE = 400; // safe limit under Firestore 500
-      for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
-        const chunk = recipients.slice(i, i + BATCH_SIZE);
-        const batch = writeBatch(db);
-
-        for (const pilgrim of chunk) {
-          const inboxId = `${fullNotification.id}_${pilgrim.nationalId.trim()}`;
-          const inboxRef = doc(db, 'pilgrim_notifications', inboxId);
-
-          const inboxItem: PilgrimNotification = {
-            id: inboxId,
-            notificationId: fullNotification.id,
-            pilgrimId: pilgrim.nationalId.trim(),
-            title: fullNotification.title,
-            body: fullNotification.body,
-            priority: fullNotification.priority,
-            isRead: false,
-            createdAt: fullNotification.sentAt || new Date().toISOString(),
-          };
-
-          batch.set(inboxRef, {
-            ...inboxItem,
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        await batch.commit();
-      }
-    }
-
-    // 3. Audit trail
-    recordActivityLog({
-      adminId: notification.createdBy.adminId,
-      adminName: notification.createdBy.adminName,
-      username: notification.createdBy.adminId,
-      userRole: notification.createdBy.role,
-      category: 'الباقات والإعلانات',
-      action: isInstant
-        ? `إرسال إشعار فوري: ${notification.title}`
-        : `جدولة إشعار: ${notification.title}`,
-      target: `المستهدفون: ${recipients.length} حاج (${notification.targetType}: ${notification.targetValue || 'الكل'})`,
-      details: `الأولوية: ${notification.priority} | النمط: ${notification.deliveryType}`,
-    }).catch(() => {});
-
-    return {
-      success: true,
-      targetCount: recipients.length,
-    };
-  } catch (err: any) {
-    console.error('Error dispatching notification:', err);
+  const adminHeaders = getNotificationAdminHeaders(notification.id);
+  if (!adminHeaders || typeof fetch !== 'function') {
     return {
       success: false,
       targetCount: 0,
-      error: err?.message || 'حدث خطأ أثناء معالجة وإرسال الإشعار.',
+      error: SERVER_API_REQUIRED_ERROR,
+    };
+  }
+
+  try {
+    const res = await fetch(resolveApiUrl('/api/notifications/dispatch'), {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify(notification),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { targetCount?: number };
+      return {
+        success: true,
+        targetCount: Number(json.targetCount ?? 0),
+      };
+    }
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    return {
+      success: false,
+      targetCount: 0,
+      error: errJson.error || 'تعذر إرسال الإشعار عبر الخادم.',
+    };
+  } catch {
+    return {
+      success: false,
+      targetCount: 0,
+      error: SERVER_API_REQUIRED_ERROR,
     };
   }
 }
 
 /**
- * Check and process any due scheduled notifications.
+ * Check and process due scheduled notifications strictly on the server.
  */
 export async function processDueScheduledNotifications(
-  scheduledNotifications: NotificationItem[],
-  pilgrims: Pilgrim[]
+  _scheduledNotifications: NotificationItem[],
+  _pilgrims: Pilgrim[]
 ): Promise<number> {
-  const now = Date.now();
-  let processedCount = 0;
-
-  for (const notif of scheduledNotifications) {
-    if (notif.status !== 'scheduled' || !notif.scheduledAt) continue;
-
-    const scheduledTime = new Date(notif.scheduledAt).getTime();
-    if (scheduledTime <= now) {
-      try {
-        const recipients = resolveTargetPilgrims(
-          notif.targetType,
-          notif.targetValue,
-          pilgrims
-        );
-
-        const sentAt = new Date().toISOString();
-
-        // Batch write recipients
-        if (recipients.length > 0) {
-          const BATCH_SIZE = 400;
-          for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
-            const chunk = recipients.slice(i, i + BATCH_SIZE);
-            const batch = writeBatch(db);
-
-            for (const pilgrim of chunk) {
-              const inboxId = `${notif.id}_${pilgrim.nationalId.trim()}`;
-              const inboxRef = doc(db, 'pilgrim_notifications', inboxId);
-
-              const inboxItem: PilgrimNotification = {
-                id: inboxId,
-                notificationId: notif.id,
-                pilgrimId: pilgrim.nationalId.trim(),
-                title: notif.title,
-                body: notif.body,
-                priority: notif.priority,
-                isRead: false,
-                createdAt: sentAt,
-              };
-
-              batch.set(inboxRef, {
-                ...inboxItem,
-                updatedAt: serverTimestamp(),
-              });
-            }
-
-            await batch.commit();
-          }
-        }
-
-        // Update master notification status
-        await updateDocument('notifications', notif.id, {
-          status: 'sent',
-          sentAt,
-          stats: {
-            ...notif.stats,
-            targetCount: recipients.length,
-            sentCount: recipients.length,
-          },
-        });
-
-        processedCount++;
-      } catch (err) {
-        console.error(`Failed to dispatch scheduled notification ${notif.id}:`, err);
-        await updateDocument('notifications', notif.id, {
-          scheduledSendError: String(err),
-        }).catch(() => {});
-      }
-    }
+  const adminHeaders = getNotificationAdminHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
+    return 0;
   }
-
-  return processedCount;
+  try {
+    const res = await fetch(resolveApiUrl('/api/notifications/process-scheduled'), {
+      method: 'POST',
+      headers: adminHeaders,
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { processedCount?: number };
+      return Number(json.processedCount || 0);
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
 }
 
 /**
- * Mark a pilgrim notification as read and increment the read count in master stats.
+ * Mark a pilgrim notification as read strictly via verified Pilgrim Portal server endpoint.
  */
 export async function markNotificationAsRead(
   inboxId: string,
-  notificationId: string
+  _notificationId: string,
+  pilgrimCredentials?: { nationalId: string; registrationReference: string }
 ): Promise<void> {
-  try {
-    const readAt = new Date().toISOString();
-    await updateDocument('pilgrim_notifications', inboxId, {
-      isRead: true,
-      readAt,
-    });
+  const nat = String(pilgrimCredentials?.nationalId || '').trim();
+  const ref = String(pilgrimCredentials?.registrationReference || '').trim();
+  if (!nat || !ref || typeof fetch !== 'function') return;
 
-    const notifRef = doc(db, 'notifications', notificationId);
-    const batch = writeBatch(db);
-    batch.update(notifRef, {
-      'stats.readCount': increment(1),
+  try {
+    await fetch(resolveApiUrl('/api/pilgrim/portal/notifications/read'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Pilgrim-National-Id': nat,
+        'X-Pilgrim-Reference': ref,
+      },
+      body: JSON.stringify({ inboxId }),
     });
-    await batch.commit().catch(() => {});
-  } catch (err) {
-    console.warn('Error marking notification as read:', err);
+  } catch {
+    // Non-blocking read-receipt update
   }
 }
 
-/**
- * Request Web Push Notification Permission from the user's browser.
- */
 export async function requestBrowserPushPermission(): Promise<'granted' | 'denied' | 'default'> {
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'denied';
   }
-
   try {
-    const permission = await Notification.requestPermission();
-    return permission;
-  } catch (err) {
-    console.warn('Notification permission error:', err);
+    return await Notification.requestPermission();
+  } catch {
     return 'denied';
   }
 }
 
-/**
- * Triggers an immediate browser notification if permission is granted.
- */
 export function triggerBrowserNotification(
   title: string,
   body: string,
@@ -339,13 +215,15 @@ export function triggerBrowserNotification(
     try {
       new Notification(title, {
         body,
-        icon: options?.icon || '/assets/aistudio/Screenshot_20261107_174409_com_instagram_android_InstagramMainActivity_441b738d.png',
+        icon:
+          options?.icon ||
+          '/assets/aistudio/Screenshot_20261107_174409_com_instagram_android_InstagramMainActivity_441b738d.png',
         tag: options?.tag || 'qaem-notification',
         dir: 'rtl',
         lang: 'ar',
       });
     } catch {
-      // Browsers in restricted iframe contexts may ignore constructor
+      // Ignore restricted iframe errors
     }
   }
 }

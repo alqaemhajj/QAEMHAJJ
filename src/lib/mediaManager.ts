@@ -1,27 +1,9 @@
-import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  query,
-  where,
-  setDoc,
-  deleteDoc,
-  arrayUnion,
-  arrayRemove,
-} from 'firebase/firestore';
-import {
-  ref as storageRef,
-  uploadBytes,
-  getDownloadURL,
-  deleteObject,
-} from 'firebase/storage';
-import { db, storage } from './firebase';
 import { CloudinaryConfig, MediaUploadPolicy } from '../types';
 import { fetchWithTimeout } from '../utils/safeFetch';
+import { getAdminAuthHeaders } from './adminApiClient';
+import { resolveApiUrl } from './apiClient';
 import {
   extractHijriYear,
-  getProtectedSeasonMediaMap,
   linkEntityToSeason,
   normalizeSeasonId,
 } from './seasons';
@@ -44,8 +26,8 @@ export interface MediaRetentionPolicy {
 }
 
 export interface MediaAssetMetadata {
-  id: string; // Independent unique asset ID (fileHash for canonical asset, or `${fileHash}_v...` for explicit seasonal/modified copy)
-  fileHash: string; // Real SHA-256 fingerprint of file binary content (never relies on filename)
+  id: string;
+  fileHash: string;
   kind: 'image' | 'video';
   url: string;
   thumbnailUrl: string;
@@ -65,8 +47,8 @@ export interface MediaAssetMetadata {
   uploadPolicy: MediaUploadPolicy;
   version: number;
   parentAssetId?: string;
-  linkedSeasonIds: string[]; // Independent across seasons (e.g., ['season-1447', 'season-1448'])
-  linkedRecordIds: string[]; // e.g., ['packages/pkg-1', 'pilgrims/1023456789_1448']
+  linkedSeasonIds: string[];
+  linkedRecordIds: string[];
   seasonLinksHistory?: MediaSeasonLinkEvent[];
   retentionPolicy?: MediaRetentionPolicy;
 }
@@ -80,9 +62,12 @@ export interface DuplicateInspectionResult {
 
 export interface MediaUploadOptions {
   kind: 'image' | 'video';
-  linkedRecordId?: string; // e.g. 'packages/pkg-1' or 'pilgrims/1023456789_1448'
-  seasonId?: string; // e.g. '1448' or 'season-1448'
-  seasonName?: string; // e.g. 'حج 1448هـ'
+  linkedRecordId?: string;
+  seasonId?: string;
+  seasonName?: string;
+  scope?: 'public' | 'private' | 'crm_attachments';
+  pilgrimCredentials?: { nationalId: string; registrationReference: string };
+  registrationNationalId?: string;
   duplicateResolution?:
     | 'reuse_existing'
     | 'upload_new_seasonal_copy'
@@ -98,9 +83,45 @@ export interface MediaUploadOptions {
 
 const inMemoryAssetCache = new Map<string, MediaAssetMetadata>();
 
+async function buildMediaRequestHeaders(params?: {
+  pilgrimCredentials?: { nationalId: string; registrationReference: string };
+}): Promise<Record<string, string>> {
+  const extra: Record<string, string> = {};
+  if (params?.pilgrimCredentials?.nationalId && params?.pilgrimCredentials?.registrationReference) {
+    extra['X-Pilgrim-National-Id'] = params.pilgrimCredentials.nationalId.trim();
+    extra['X-Pilgrim-Reference'] = params.pilgrimCredentials.registrationReference.trim();
+  }
+  return getAdminAuthHeaders(extra);
+}
+
+/**
+ * Resolves a short-lived signed download URL for private documents / CRM attachments.
+ */
+export async function getSignedPrivateMediaUrl(
+  storagePathOrRef: string,
+  pilgrimCredentials?: { nationalId: string; registrationReference: string }
+): Promise<string> {
+  const clean = String(storagePathOrRef || '').trim();
+  if (!clean) return '';
+  if (!clean.startsWith('/api/media/private-ref/') && !clean.startsWith('private/') && !clean.startsWith('crm_attachments/')) {
+    return clean;
+  }
+  const headers = await buildMediaRequestHeaders({ pilgrimCredentials });
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/media/private-access-url'), {
+    method: 'POST',
+    timeoutMs: 6000,
+    headers,
+    body: JSON.stringify({ storagePath: clean }),
+  });
+  if (!resp.ok) {
+    throw new Error('تعذر إصدار تصريح الوصول المؤقت للمستند الخاص.');
+  }
+  const data = await resp.json().catch(() => ({}));
+  return data?.downloadUrl ? resolveApiUrl(String(data.downloadUrl)) : '';
+}
+
 /**
  * Computes SHA-256 hex digest of a Blob/File/ArrayBuffer for content-based deduplication.
- * Never depends on file name.
  */
 export async function computeFileSha256(input: Blob | ArrayBuffer): Promise<string> {
   const buffer = input instanceof Blob ? await input.arrayBuffer() : input;
@@ -156,8 +177,7 @@ export function dataUrlToFile(dataUrl: string, defaultName = 'asset.webp'): File
 }
 
 /**
- * Inspects a file BEFORE upload using its SHA-256 content fingerprint (not filename)
- * to discover if an identical asset already exists across current or previous seasons.
+ * Inspects a file BEFORE upload using its SHA-256 content fingerprint through the backend catalog.
  */
 export async function inspectMediaFileBeforeUpload(
   fileOrBlob: File | Blob,
@@ -166,7 +186,6 @@ export async function inspectMediaFileBeforeUpload(
   const fileHash = await computeFileSha256(fileOrBlob);
   const matchesMap = new Map<string, MediaAssetMetadata>();
 
-  // 1. Check in-memory cache
   for (const cached of inMemoryAssetCache.values()) {
     if (
       cached.fileHash === fileHash &&
@@ -179,26 +198,25 @@ export async function inspectMediaFileBeforeUpload(
     }
   }
 
-  // 2. Check Firestore canonical doc & any copies sharing the same SHA-256 fileHash
   try {
-    const canonicalSnap = await getDoc(doc(db, 'mediaAssets', fileHash));
-    if (canonicalSnap.exists()) {
-      const d = canonicalSnap.data() as MediaAssetMetadata;
-      if (d?.url && !d.url.startsWith('blob:') && !d.url.startsWith('data:')) {
-        matchesMap.set(canonicalSnap.id, { ...d, id: canonicalSnap.id });
-      }
-    }
-
-    const q = query(collection(db, 'mediaAssets'), where('fileHash', '==', fileHash));
-    const qSnap = await getDocs(q);
-    for (const snapDoc of qSnap.docs) {
-      const d = snapDoc.data() as MediaAssetMetadata;
-      if (d?.url && !d.url.startsWith('blob:') && !d.url.startsWith('data:') && d.kind === kind) {
-        matchesMap.set(snapDoc.id, { ...d, id: snapDoc.id });
+    const headers = await getAdminAuthHeaders();
+    const resp = await fetchWithTimeout(resolveApiUrl('/api/media/inspect'), {
+      method: 'POST',
+      timeoutMs: 5000,
+      headers,
+      body: JSON.stringify({ fileHash, kind }),
+    });
+    if (resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      const rows = Array.isArray(data.existingMatches) ? (data.existingMatches as MediaAssetMetadata[]) : [];
+      for (const d of rows) {
+        if (d?.url && !d.url.startsWith('blob:') && !d.url.startsWith('data:')) {
+          matchesMap.set(d.id, d);
+        }
       }
     }
   } catch {
-    // Graceful fallback if offline
+    // Graceful when offline
   }
 
   const existingMatches = Array.from(matchesMap.values()).sort(
@@ -388,104 +406,115 @@ export async function inspectAndExtractVideoThumbnail(
   });
 }
 
-/**
- * Internal helper that uploads a single binary blob to Cloudinary, Server CDN, or Firebase Storage.
- */
-async function uploadBinaryBlobToStorage(params: {
+async function uploadBinaryBlobToServer(params: {
   blob: Blob;
   storageKey: string;
   mimeType: string;
   ext: string;
+  fileName?: string;
+  scope?: 'public' | 'private' | 'crm_attachments';
+  linkedRecordId?: string;
+  pilgrimCredentials?: { nationalId: string; registrationReference: string };
+  registrationNationalId?: string;
   isThumbnail?: boolean;
   cloudinaryConfig?: CloudinaryConfig;
 }): Promise<{
   url: string;
   storagePath: string;
-  provider: 'firebase_storage' | 'cloudinary' | 'server_cdn';
+  provider: 'cloudinary' | 'server_cdn';
 }> {
-  const { blob, storageKey, mimeType, ext, isThumbnail, cloudinaryConfig } = params;
+  const {
+    blob,
+    storageKey,
+    mimeType,
+    ext,
+    fileName,
+    scope,
+    linkedRecordId,
+    pilgrimCredentials,
+    registrationNationalId,
+    isThumbnail,
+    cloudinaryConfig,
+  } = params;
   const suffix = isThumbnail ? '_thumb' : '';
   const storageFileName = `${storageKey}${suffix}.${ext}`;
-  const firebaseStoragePath = `alqaem_media/${storageFileName}`;
 
-  const envCloudName = (import.meta as any).env?.VITE_CLOUDINARY_CLOUD_NAME || '';
-  const envUploadPreset = (import.meta as any).env?.VITE_CLOUDINARY_UPLOAD_PRESET || '';
-  const cloudName = (cloudinaryConfig?.cloudName || envCloudName || '').trim();
-  const uploadPreset = (cloudinaryConfig?.uploadPreset || envUploadPreset || '').trim();
+  const effectiveScope: 'public' | 'private' | 'crm_attachments' =
+    scope ||
+    (linkedRecordId?.startsWith('crm_')
+      ? 'crm_attachments'
+      : linkedRecordId?.startsWith('pilgrims/') || registrationNationalId
+      ? 'private'
+      : 'public');
 
-  if (cloudName && uploadPreset) {
-    try {
-      const resourceType = mimeType.startsWith('video/') ? 'video' : 'image';
-      const endpoint = `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`;
-      const formData = new FormData();
-      formData.append('file', blob, storageFileName);
-      formData.append('upload_preset', uploadPreset);
+  // Optional Cloudinary CDN ONLY for public campaign media
+  if (effectiveScope === 'public') {
+    const envCloudName = (import.meta as any).env?.VITE_CLOUDINARY_CLOUD_NAME || '';
+    const envUploadPreset = (import.meta as any).env?.VITE_CLOUDINARY_UPLOAD_PRESET || '';
+    const cloudName = (cloudinaryConfig?.cloudName || envCloudName || '').trim();
+    const uploadPreset = (cloudinaryConfig?.uploadPreset || envUploadPreset || '').trim();
 
-      const resp = await fetch(endpoint, { method: 'POST', body: formData });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data?.secure_url) {
-          const optimizedUrl = String(data.secure_url).includes('/upload/')
-            ? String(data.secure_url).replace('/upload/', '/upload/f_auto,q_auto/')
-            : String(data.secure_url);
-          return {
-            url: optimizedUrl,
-            storagePath: String(data.public_id || firebaseStoragePath),
-            provider: 'cloudinary',
-          };
+    if (cloudName && uploadPreset) {
+      try {
+        const resourceType = mimeType.startsWith('video/') ? 'video' : 'image';
+        const endpoint = `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`;
+        const formData = new FormData();
+        formData.append('file', blob, storageFileName);
+        formData.append('upload_preset', uploadPreset);
+
+        const resp = await fetch(endpoint, { method: 'POST', body: formData });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data?.secure_url) {
+            const optimizedUrl = String(data.secure_url).includes('/upload/')
+              ? String(data.secure_url).replace('/upload/', '/upload/f_auto,q_auto/')
+              : String(data.secure_url);
+            return {
+              url: optimizedUrl,
+              storagePath: String(data.public_id || `cloudinary/${storageFileName}`),
+              provider: 'cloudinary',
+            };
+          }
         }
+      } catch {
+        // Fall through to authenticated Express server upload
       }
-    } catch {
-      // Fall through
     }
   }
 
-  try {
-    const base64Data = await blobToBase64(blob);
-    const resp = await fetch('/api/media/upload', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        fileHash: storageKey,
-        mimeType,
-        base64Data,
-        isThumbnail: Boolean(isThumbnail),
-      }),
-    });
-    if (resp.ok) {
-      const result = await resp.json();
-      if (result?.url) {
-        return {
-          url: String(result.url),
-          storagePath: String(result.storagePath || `uploads/media/${storageFileName}`),
-          provider: 'server_cdn',
-        };
-      }
-    }
-  } catch {
-    // Fall through
+  const base64Data = await blobToBase64(blob);
+  const headers = await buildMediaRequestHeaders({ pilgrimCredentials });
+  const bodyPayload: Record<string, any> = {
+    fileHash: storageKey,
+    mimeType,
+    fileName: fileName || storageFileName,
+    base64Data,
+    scope: effectiveScope,
+    linkedRecordId,
+    isThumbnail: Boolean(isThumbnail),
+  };
+  if (registrationNationalId) {
+    bodyPayload.purpose = 'registration_id';
+    bodyPayload.registrationNationalId = registrationNationalId;
   }
 
-  try {
-    const refObj = storageRef(storage, firebaseStoragePath);
-    await uploadBytes(refObj, blob, {
-      contentType: mimeType,
-      cacheControl: 'public,max-age=31536000,immutable',
-    });
-    const downloadUrl = await getDownloadURL(refObj);
-    return {
-      url: downloadUrl,
-      storagePath: firebaseStoragePath,
-      provider: 'firebase_storage',
-    };
-  } catch {
-    const objUrl = URL.createObjectURL(blob);
-    return {
-      url: objUrl,
-      storagePath: firebaseStoragePath,
-      provider: 'server_cdn',
-    };
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/media/upload'), {
+    method: 'POST',
+    timeoutMs: 30000,
+    headers,
+    body: JSON.stringify(bodyPayload),
+  });
+
+  const result = await resp.json().catch(() => ({}));
+  if (!resp.ok || !result?.url) {
+    throw new Error(result?.error || 'تعذر رفع الملف عبر الخادم الآمن. يرجى التحقق من الجلسة وصيغة الملف.');
   }
+
+  return {
+    url: String(result.url),
+    storagePath: String(result.storagePath || `uploads/media/${storageFileName}`),
+    provider: 'server_cdn',
+  };
 }
 
 /**
@@ -502,62 +531,32 @@ export async function reuseExistingMediaAsset(
 ): Promise<MediaAssetMetadata | null> {
   const { linkedRecordId, seasonId, seasonName, note } = params;
   const cleanSeasonId = seasonId ? normalizeSeasonId(seasonId) : undefined;
-  const nowIso = new Date().toISOString();
 
   try {
-    const ref = doc(db, 'mediaAssets', assetId);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-
-    const existing = snap.data() as MediaAssetMetadata;
-    const historyEvent: MediaSeasonLinkEvent = {
-      seasonId: cleanSeasonId || 'global',
-      seasonName: seasonName || (cleanSeasonId ? `حج ${extractHijriYear(cleanSeasonId)}هـ` : undefined),
-      recordId: linkedRecordId,
-      action: 'reused',
-      timestamp: nowIso,
-      note: note || 'إعادة استخدام نفس الملف الموثق دون تكرار مساحة التخزين',
-    };
-
-    const nextHistory = [historyEvent, ...(existing.seasonLinksHistory || [])].slice(0, 40);
-    const nextLinkedSeasons = Array.from(
-      new Set([...(existing.linkedSeasonIds || []), ...(cleanSeasonId ? [cleanSeasonId] : [])])
+    const headers = await getAdminAuthHeaders();
+    const resp = await fetchWithTimeout(
+      resolveApiUrl(`/api/media/assets/${encodeURIComponent(assetId)}/reuse`),
+      {
+        method: 'POST',
+        timeoutMs: 6000,
+        headers,
+        body: JSON.stringify({ linkedRecordId, seasonId: cleanSeasonId, seasonName, note }),
+      }
     );
-    const nextLinkedRecords = Array.from(
-      new Set([...(existing.linkedRecordIds || []), ...(linkedRecordId ? [linkedRecordId] : [])])
-    );
-
-    const updatePayload: Partial<MediaAssetMetadata> = {
-      linkedSeasonIds: nextLinkedSeasons,
-      linkedRecordIds: nextLinkedRecords,
-      seasonLinksHistory: nextHistory,
-      retentionPolicy: {
-        preserveInArchive: true,
-        status: 'active',
-        lastReferencedAt: nowIso,
-        retentionMinDays: existing.retentionPolicy?.retentionMinDays ?? 365,
-      },
-    };
-
-    await setDoc(ref, updatePayload, { merge: true });
+    if (!resp.ok) return null;
+    const data = await resp.json().catch(() => ({}));
+    const updated = data?.asset as MediaAssetMetadata | undefined;
+    if (!updated) return null;
 
     if (cleanSeasonId) {
       linkEntityToSeason({
         seasonIdOrYear: cleanSeasonId,
         entityType: 'mediaAsset',
         entityId: assetId,
-        note: `إعادة استخدام الملف (${existing.fileName})`,
+        note: `إعادة استخدام الملف (${updated.fileName})`,
       }).catch(() => {});
     }
 
-    const updated: MediaAssetMetadata = {
-      ...existing,
-      ...updatePayload,
-      id: assetId,
-      uploadPolicy: existing.uploadPolicy === 'new_file' && nextLinkedSeasons.length > 1
-        ? 'reused_existing'
-        : existing.uploadPolicy || 'reused_existing',
-    };
     inMemoryAssetCache.set(assetId, updated);
     return updated;
   } catch {
@@ -566,12 +565,7 @@ export async function reuseExistingMediaAsset(
 }
 
 /**
- * Main Season-Aware Media Upload & Policy Engine:
- * Supports 4 explicit policies:
- * 1) `new_file`: Brand new SHA-256 content -> compress to WebP/extract video thumb -> store & index
- * 2) `reused_existing`: Exact SHA-256 match reused across seasons/records -> links without uploading duplicate physical file
- * 3) `new_seasonal_copy`: New independent physical copy for a new season even if matching previous season's file
- * 4) `modified_version`: Updated/replaced version stored independently while preserving previous season asset & links
+ * Main Season-Aware Media Upload & Policy Engine (Server-Validated Binary + Magic Bytes).
  */
 export async function uploadOptimizedMedia(
   fileOrBlob: File | Blob,
@@ -582,6 +576,9 @@ export async function uploadOptimizedMedia(
     linkedRecordId,
     seasonId,
     seasonName,
+    scope,
+    pilgrimCredentials,
+    registrationNationalId,
     duplicateResolution = 'reuse_existing',
     existingAssetIdToReuse,
     replacingAssetUrlOrId,
@@ -614,12 +611,10 @@ export async function uploadOptimizedMedia(
   const inspection = await inspectMediaFileBeforeUpload(fileOrBlob, kind);
   const rawHash = inspection.fileHash;
 
-  // Safe unlink only for current record/season if replacing an old image (never harms other seasons!)
   if (replacingAssetUrlOrId && linkedRecordId) {
     unlinkAndCleanupMediaIfUnused(replacingAssetUrlOrId, linkedRecordId, cleanSeasonId).catch(() => {});
   }
 
-  // Handle explicit REUSE of an existing asset
   if (duplicateResolution === 'reuse_existing' && (existingAssetIdToReuse || inspection.primaryMatch)) {
     const targetAssetId = existingAssetIdToReuse || inspection.primaryMatch!.id;
     const reused = await reuseExistingMediaAsset(targetAssetId, {
@@ -634,7 +629,6 @@ export async function uploadOptimizedMedia(
     }
   }
 
-  // Determine Asset ID, Storage Key, Version, and Upload Policy
   const hasExistingMatches = inspection.existingMatches.length > 0;
   let uploadPolicy: MediaUploadPolicy = 'new_file';
   let parentAssetId: string | undefined = undefined;
@@ -681,17 +675,39 @@ export async function uploadOptimizedMedia(
         : 'رفع وتوثيق ملف جديد في المكتبة المركزية',
   };
 
+  const registerAssetCatalog = async (metadata: MediaAssetMetadata) => {
+    try {
+      const headers = await buildMediaRequestHeaders({ pilgrimCredentials });
+      const payload = registrationNationalId
+        ? { ...metadata, purpose: 'registration_id', registrationNationalId }
+        : metadata;
+      await fetchWithTimeout(resolveApiUrl('/api/media/assets'), {
+        method: 'POST',
+        timeoutMs: 6000,
+        headers,
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      // Non-blocking catalog index sync
+    }
+  };
+
   if (kind === 'image') {
     onProgress?.(25, 'جاري ضغط الصورة وتحويلها إلى صيغة WebP عالية الكفاءة...');
     const optimized = await optimizeImageToWebP(fileOrBlob, maxDimension, quality);
     const ext = optimized.format === 'webp' ? 'webp' : 'jpg';
 
-    onProgress?.(55, 'جاري رفع الصورة المضغوطة إلى وحدة التخزين...');
-    const mainUpload = await uploadBinaryBlobToStorage({
+    onProgress?.(55, 'جاري رفع الصورة المضغوطة إلى الخادم الآمن...');
+    const mainUpload = await uploadBinaryBlobToServer({
       blob: optimized.blob,
       storageKey,
       mimeType: optimized.mimeType,
       ext,
+      fileName: rawFileName.replace(/\.[^.]+$/, `.${ext}`),
+      scope,
+      linkedRecordId,
+      pilgrimCredentials,
+      registrationNationalId,
       isThumbnail: false,
       cloudinaryConfig,
     });
@@ -702,11 +718,16 @@ export async function uploadOptimizedMedia(
     if (generateThumbnail && (optimized.width > 420 || optimized.height > 420)) {
       onProgress?.(80, 'جاري توليد الصورة المصغرة (Thumbnail)...');
       const thumbOptimized = await optimizeImageToWebP(fileOrBlob, 380, 0.72);
-      const thumbUpload = await uploadBinaryBlobToStorage({
+      const thumbUpload = await uploadBinaryBlobToServer({
         blob: thumbOptimized.blob,
         storageKey,
         mimeType: thumbOptimized.mimeType,
         ext: thumbOptimized.format === 'webp' ? 'webp' : 'jpg',
+        fileName: `${storageKey}_thumb.${thumbOptimized.format === 'webp' ? 'webp' : 'jpg'}`,
+        scope,
+        linkedRecordId,
+        pilgrimCredentials,
+        registrationNationalId,
         isThumbnail: true,
         cloudinaryConfig,
       });
@@ -752,20 +773,14 @@ export async function uploadOptimizedMedia(
       },
     };
 
-    if (!mainUpload.url.startsWith('blob:')) {
-      try {
-        await setDoc(doc(db, 'mediaAssets', assetId), metadata, { merge: true });
-      } catch {
-        // Non-blocking if offline
-      }
-      if (cleanSeasonId) {
-        linkEntityToSeason({
-          seasonIdOrYear: cleanSeasonId,
-          entityType: 'mediaAsset',
-          entityId: assetId,
-          note: `رفع صورة (${metadata.fileName})`,
-        }).catch(() => {});
-      }
+    await registerAssetCatalog(metadata);
+    if (cleanSeasonId) {
+      linkEntityToSeason({
+        seasonIdOrYear: cleanSeasonId,
+        entityType: 'mediaAsset',
+        entityId: assetId,
+        note: `رفع صورة (${metadata.fileName})`,
+      }).catch(() => {});
     }
 
     inMemoryAssetCache.set(assetId, metadata);
@@ -777,12 +792,17 @@ export async function uploadOptimizedMedia(
     const mimeType = fileOrBlob.type || 'video/mp4';
     const ext = mimeType.includes('webm') ? 'webm' : 'mp4';
 
-    onProgress?.(55, 'جاري رفع الفيديو إلى وحدة التخزين السحابية...');
-    const mainUpload = await uploadBinaryBlobToStorage({
+    onProgress?.(55, 'جاري رفع الفيديو إلى الخادم الآمن...');
+    const mainUpload = await uploadBinaryBlobToServer({
       blob: fileOrBlob,
       storageKey,
       mimeType,
       ext,
+      fileName: rawFileName,
+      scope,
+      linkedRecordId,
+      pilgrimCredentials,
+      registrationNationalId,
       isThumbnail: false,
       cloudinaryConfig,
     });
@@ -792,11 +812,16 @@ export async function uploadOptimizedMedia(
 
     if (videoInfo.thumbnailBlob) {
       onProgress?.(85, 'جاري حفظ الصورة المصغرة للفيديو...');
-      const thumbUpload = await uploadBinaryBlobToStorage({
+      const thumbUpload = await uploadBinaryBlobToServer({
         blob: videoInfo.thumbnailBlob,
         storageKey,
         mimeType: 'image/webp',
         ext: 'webp',
+        fileName: `${storageKey}_thumb.webp`,
+        scope,
+        linkedRecordId,
+        pilgrimCredentials,
+        registrationNationalId,
         isThumbnail: true,
         cloudinaryConfig,
       });
@@ -837,20 +862,14 @@ export async function uploadOptimizedMedia(
       },
     };
 
-    if (!mainUpload.url.startsWith('blob:')) {
-      try {
-        await setDoc(doc(db, 'mediaAssets', assetId), metadata, { merge: true });
-      } catch {
-        // Non-blocking if offline
-      }
-      if (cleanSeasonId) {
-        linkEntityToSeason({
-          seasonIdOrYear: cleanSeasonId,
-          entityType: 'mediaAsset',
-          entityId: assetId,
-          note: `رفع فيديو (${metadata.fileName})`,
-        }).catch(() => {});
-      }
+    await registerAssetCatalog(metadata);
+    if (cleanSeasonId) {
+      linkEntityToSeason({
+        seasonIdOrYear: cleanSeasonId,
+        entityType: 'mediaAsset',
+        entityId: assetId,
+        note: `رفع فيديو (${metadata.fileName})`,
+      }).catch(() => {});
     }
 
     inMemoryAssetCache.set(assetId, metadata);
@@ -860,44 +879,31 @@ export async function uploadOptimizedMedia(
 }
 
 /**
- * Fetches all media assets sorted newest-first, optionally filtered by seasonId or kind.
+ * Fetches all media assets from the authenticated backend catalog.
  */
 export async function getMediaLibraryAssets(filters?: {
   seasonId?: string;
   kind?: 'image' | 'video';
 }): Promise<MediaAssetMetadata[]> {
   try {
-    const snap = await getDocs(collection(db, 'mediaAssets'));
-    const normSeason = filters?.seasonId ? normalizeSeasonId(filters.seasonId) : null;
-    const rawYear = filters?.seasonId ? extractHijriYear(filters.seasonId) : null;
-
-    return snap.docs
-      .map((d) => ({ ...(d.data() as MediaAssetMetadata), id: d.id }))
-      .filter((asset) => {
-        if (filters?.kind && asset.kind !== filters.kind) return false;
-        if (normSeason) {
-          const seasons = asset.linkedSeasonIds || [];
-          const hasSeason =
-            seasons.includes(normSeason) ||
-            (rawYear ? seasons.includes(rawYear) : false) ||
-            (asset.seasonLinksHistory || []).some(
-              (h) => h.seasonId === normSeason || h.seasonId === rawYear
-            );
-          if (!hasSeason) return false;
-        }
-        return Boolean(asset.url && !asset.url.startsWith('blob:'));
-      })
-      .sort((a, b) => (b.uploadedAt || '').localeCompare(a.uploadedAt || ''));
+    const headers = await getAdminAuthHeaders();
+    const qs = new URLSearchParams();
+    if (filters?.seasonId) qs.set('seasonId', filters.seasonId);
+    if (filters?.kind) qs.set('kind', filters.kind);
+    const resp = await fetchWithTimeout(resolveApiUrl(`/api/media/assets?${qs.toString()}`), {
+      timeoutMs: 6000,
+      headers,
+    });
+    if (!resp.ok) return [];
+    const data = await resp.json().catch(() => ({}));
+    return Array.isArray(data.assets) ? (data.assets as MediaAssetMetadata[]) : [];
   } catch {
     return [];
   }
 }
 
 /**
- * Season-Aware Unlink & Retention-Protected Cleanup:
- * - Unlinks ONLY the given `linkedRecordId`
- * - NEVER deletes a file if it is still linked to any other record OR any protected/archived season!
- * - Applies retention policy before physical deletion.
+ * Season-Aware Unlink & Retention-Protected Cleanup through the backend API.
  */
 export async function unlinkAndCleanupMediaIfUnused(
   mediaUrlOrAssetId: string | undefined,
@@ -913,130 +919,29 @@ export async function unlinkAndCleanupMediaIfUnused(
   }
 
   try {
-    const snap = await getDocs(collection(db, 'mediaAssets'));
-    const matchingDoc = snap.docs.find((d) => {
-      const data = d.data() as MediaAssetMetadata;
-      return (
-        d.id === cleanTarget ||
-        data.url === cleanTarget ||
-        data.thumbnailUrl === cleanTarget
-      );
+    const headers = await getAdminAuthHeaders();
+    const resp = await fetchWithTimeout(resolveApiUrl('/api/media/unlink'), {
+      method: 'POST',
+      timeoutMs: 6000,
+      headers,
+      body: JSON.stringify({ mediaUrlOrAssetId: cleanTarget, linkedRecordId, seasonId }),
     });
-
-    if (!matchingDoc) {
-      return { deletedPhysically: false, reason: 'asset_not_indexed' };
+    if (!resp.ok) return { deletedPhysically: false, reason: 'error' };
+    const data = await resp.json().catch(() => ({}));
+    if (data?.deletedPhysically) {
+      inMemoryAssetCache.clear();
     }
-
-    const asset = { ...(matchingDoc.data() as MediaAssetMetadata), id: matchingDoc.id };
-    const remainingLinks = (asset.linkedRecordIds || []).filter((id) => id !== linkedRecordId);
-    const nowIso = new Date().toISOString();
-    const normSeason = seasonId ? normalizeSeasonId(seasonId) : undefined;
-
-    const historyEntry: MediaSeasonLinkEvent = {
-      seasonId: normSeason || 'global',
-      recordId: linkedRecordId,
-      action: 'unlinked',
-      timestamp: nowIso,
-      note: 'فك ارتباط الملف من السجل الحالي',
+    return {
+      deletedPhysically: Boolean(data?.deletedPhysically),
+      reason: String(data?.reason || 'done'),
     };
-    const nextHistory = [historyEntry, ...(asset.seasonLinksHistory || [])].slice(0, 40);
-
-    // Check season archive protection across ALL seasons in Firestore
-    const { protectedSeasonIds, protectedMediaAssetIds } = await getProtectedSeasonMediaMap();
-    const hasOtherProtectedSeasonLink = (asset.linkedSeasonIds || []).some((sid) => {
-      const nSid = normalizeSeasonId(sid);
-      if (normSeason && nSid === normSeason && remainingLinks.length === 0) {
-        // Still keep archived protection if that season explicitly protects archived media and is archived
-        return protectedMediaAssetIds.has(asset.id);
-      }
-      return protectedSeasonIds.has(nSid) || protectedSeasonIds.has(sid);
-    });
-
-    const isProtectedByArchive =
-      protectedMediaAssetIds.has(asset.id) || hasOtherProtectedSeasonLink;
-
-    if (remainingLinks.length > 0 || isProtectedByArchive) {
-      // Keep the physical file safe! Only remove this specific record link.
-      await setDoc(
-        doc(db, 'mediaAssets', matchingDoc.id),
-        {
-          linkedRecordIds: arrayRemove(linkedRecordId),
-          seasonLinksHistory: nextHistory,
-          retentionPolicy: {
-            preserveInArchive: true,
-            status: remainingLinks.length > 0 ? 'active' : 'archived_protected',
-            lastReferencedAt: asset.retentionPolicy?.lastReferencedAt || nowIso,
-            ...(remainingLinks.length === 0 ? { unlinkedAt: nowIso } : {}),
-            retentionMinDays: asset.retentionPolicy?.retentionMinDays ?? 365,
-          },
-        },
-        { merge: true }
-      );
-      return {
-        deletedPhysically: false,
-        reason:
-          remainingLinks.length > 0
-            ? 'still_linked_to_other_records'
-            : 'protected_by_season_archive_policy',
-      };
-    }
-
-    // Zero active links and NOT protected by any archived/active season — safe to clean up
-    await deletePhysicalAssetFile(asset);
-    await deleteDoc(doc(db, 'mediaAssets', matchingDoc.id));
-    inMemoryAssetCache.delete(matchingDoc.id);
-    return { deletedPhysically: true, reason: 'no_links_and_retention_cleared' };
   } catch {
     return { deletedPhysically: false, reason: 'error' };
   }
 }
 
-async function deletePhysicalAssetFile(asset: MediaAssetMetadata): Promise<void> {
-  if (asset.provider === 'server_cdn' && asset.storagePath) {
-    let bearer = '';
-    try {
-      const { auth } = await import('./firebase');
-      bearer = (await auth.currentUser?.getIdToken().catch(() => '')) || '';
-    } catch {
-      // ignore
-    }
-    if (!bearer && typeof window !== 'undefined') {
-      try {
-        const sess = window.localStorage.getItem('qaem_admin_session_token') || '';
-        if (sess.startsWith('qaem_sess_')) bearer = sess;
-      } catch {
-        // ignore
-      }
-    }
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
-    };
-    await fetchWithTimeout('/api/media/delete', {
-      method: 'POST',
-      timeoutMs: 6000,
-      headers,
-      body: JSON.stringify({ storagePath: asset.storagePath }),
-    }).catch(() => {});
-    if (asset.thumbnailStoragePath && asset.thumbnailStoragePath !== asset.storagePath) {
-      await fetchWithTimeout('/api/media/delete', {
-        method: 'POST',
-        timeoutMs: 6000,
-        headers,
-        body: JSON.stringify({ storagePath: asset.thumbnailStoragePath }),
-      }).catch(() => {});
-    }
-  } else if (asset.provider === 'firebase_storage' && asset.storagePath) {
-    await deleteObject(storageRef(storage, asset.storagePath)).catch(() => {});
-    if (asset.thumbnailStoragePath && asset.thumbnailStoragePath !== asset.storagePath) {
-      await deleteObject(storageRef(storage, asset.thumbnailStoragePath)).catch(() => {});
-    }
-  }
-}
-
 /**
- * Automatically inspects a document payload before writing to Firestore.
- * Converts any legacy `data:image/...` or `data:video/...` Base64 strings to compressed WebP/Storage URLs.
+ * Sanitizes document fields before backend submission (converts any inline data URLs via server upload).
  */
 export async function sanitizeDocumentMediaFields<T extends Record<string, any>>(
   collectionPath: string,
@@ -1104,9 +1009,7 @@ export async function sanitizeDocumentMediaFields<T extends Record<string, any>>
 }
 
 /**
- * Audits `mediaAssets` & collections while strictly honoring Season Archives and Retention Policies:
- * - Migrates any remaining legacy Base64 fields to WebP URLs
- * - Never deletes media protected by archived/active seasons or linked to any record
+ * Triggers server-side media retention and orphan cleanup audit (General Admin only).
  */
 export async function runMediaStorageAuditAndCleanup(): Promise<{
   totalAssetsScanned: number;
@@ -1115,86 +1018,33 @@ export async function runMediaStorageAuditAndCleanup(): Promise<{
   base64MigratedCount: number;
   bytesSavedEstimate: number;
 }> {
-  let totalAssetsScanned = 0;
-  let orphansDeleted = 0;
-  let protectedArchivedCount = 0;
-  let base64MigratedCount = 0;
-  let bytesSavedEstimate = 0;
-
   try {
-    const referencedUrls = new Set<string>();
-    const { protectedSeasonIds, protectedMediaAssetIds } = await getProtectedSeasonMediaMap();
-
-    const collectionsToCheck = ['packages', 'announcements', 'pilgrims'];
-    for (const colName of collectionsToCheck) {
-      const snap = await getDocs(collection(db, colName));
-      for (const docSnap of snap.docs) {
-        const raw = docSnap.data();
-        let needsUpdate = false;
-        const updatedFields: Record<string, any> = {};
-
-        for (const [k, v] of Object.entries(raw)) {
-          if (typeof v === 'string') {
-            if (v.startsWith('data:image/') || v.startsWith('data:video/')) {
-              const approxBytes = Math.round((v.length * 3) / 4);
-              const sanitized = await sanitizeDocumentMediaFields(colName, docSnap.id, { [k]: v });
-              if (sanitized[k] && !sanitized[k].startsWith('data:')) {
-                updatedFields[k] = sanitized[k];
-                referencedUrls.add(sanitized[k]);
-                needsUpdate = true;
-                base64MigratedCount++;
-                bytesSavedEstimate += approxBytes;
-              }
-            } else if (v.startsWith('http://') || v.startsWith('https://') || v.startsWith('/uploads/media/')) {
-              referencedUrls.add(v.trim());
-            }
-          }
-        }
-
-        if (needsUpdate) {
-          await setDoc(doc(db, colName, docSnap.id), updatedFields, { merge: true });
-        }
-      }
+    const headers = await getAdminAuthHeaders();
+    const resp = await fetchWithTimeout(resolveApiUrl('/api/media/cleanup-audit'), {
+      method: 'POST',
+      timeoutMs: 12000,
+      headers,
+    });
+    if (resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      return {
+        totalAssetsScanned: Number(data.totalAssetsScanned || 0),
+        orphansDeleted: Number(data.orphansDeleted || 0),
+        protectedArchivedCount: Number(data.protectedArchivedCount || 0),
+        base64MigratedCount: Number(data.base64MigratedCount || 0),
+        bytesSavedEstimate: Number(data.bytesSavedEstimate || 0),
+      };
     }
-
-    const assetsSnap = await getDocs(collection(db, 'mediaAssets'));
-    totalAssetsScanned = assetsSnap.docs.length;
-
-    for (const assetDoc of assetsSnap.docs) {
-      const asset = { ...(assetDoc.data() as MediaAssetMetadata), id: assetDoc.id };
-      const isReferencedByUrl =
-        referencedUrls.has(asset.url) ||
-        (asset.thumbnailUrl && referencedUrls.has(asset.thumbnailUrl));
-      const isReferencedByRecord = (asset.linkedRecordIds || []).length > 0;
-      const isProtectedBySeasonArchive =
-        protectedMediaAssetIds.has(asset.id) ||
-        (asset.linkedSeasonIds || []).some((sid) => protectedSeasonIds.has(normalizeSeasonId(sid)));
-
-      if (isReferencedByUrl || isReferencedByRecord) {
-        continue;
-      }
-
-      if (isProtectedBySeasonArchive && asset.retentionPolicy?.preserveInArchive !== false) {
-        protectedArchivedCount++;
-        continue;
-      }
-
-      await deletePhysicalAssetFile(asset);
-      await deleteDoc(doc(db, 'mediaAssets', assetDoc.id));
-      inMemoryAssetCache.delete(assetDoc.id);
-      orphansDeleted++;
-      bytesSavedEstimate += asset.compressedSizeBytes || 0;
-    }
-  } catch (err) {
-    console.warn('Media storage audit notice:', err);
+  } catch {
+    // Non-blocking audit
   }
 
   return {
-    totalAssetsScanned,
-    orphansDeleted,
-    protectedArchivedCount,
-    base64MigratedCount,
-    bytesSavedEstimate,
+    totalAssetsScanned: 0,
+    orphansDeleted: 0,
+    protectedArchivedCount: 0,
+    base64MigratedCount: 0,
+    bytesSavedEstimate: 0,
   };
 }
 
@@ -1240,8 +1090,7 @@ export function extractAudioDurationSeconds(blob: Blob): Promise<number> {
 }
 
 /**
- * Uploads a short supervisor ritual explanation audio clip (up to 15 MB) to /api/media/upload
- * or Firebase Storage, returning only URL + metadata (Zero-Base64 in Firestore).
+ * Uploads a short supervisor ritual explanation audio clip (up to 15 MB) to /api/media/upload.
  */
 export async function uploadRitualAudioBlob(params: {
   blob: Blob;
@@ -1286,72 +1135,48 @@ export async function uploadRitualAudioBlob(params: {
     extractAudioDurationSeconds(blob),
   ]);
 
-  // 1) Primary: Express server persistent/deduplicated binary endpoint
-  try {
-    const base64Data = await blobToBase64(blob);
-    const resp = await fetchWithTimeout('/api/media/upload', {
-      method: 'POST',
-      timeoutMs: 20000,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        fileHash: `audio_${fileHash}`,
-        mimeType: cleanMime,
-        base64Data,
-        isThumbnail: false,
-      }),
-    });
-    if (resp.ok) {
-      const data = await resp.json();
-      if (data?.url) {
-        return {
-          url: String(data.url),
-          storagePath: String(data.storagePath || `uploads/media/audio_${fileHash}.${ext}`),
-          fileHash,
-          durationSeconds,
-          fileSizeBytes: blob.size,
-          mimeType: cleanMime,
-        };
-      }
-    }
-  } catch {
-    // Fall through to Firebase Storage / Cloudinary
-  }
-
-  // 2) Fallback: Firebase Storage
-  try {
-    const firebaseAudioPath = `alqaem_audio/audio_${fileHash}.${ext}`;
-    const refObj = storageRef(storage, firebaseAudioPath);
-    await uploadBytes(refObj, blob, {
-      contentType: cleanMime,
-      cacheControl: 'public,max-age=31536000,immutable',
-    });
-    const downloadUrl = await getDownloadURL(refObj);
-    return {
-      url: downloadUrl,
-      storagePath: firebaseAudioPath,
-      fileHash,
-      durationSeconds,
-      fileSizeBytes: blob.size,
+  const base64Data = await blobToBase64(blob);
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/media/upload'), {
+    method: 'POST',
+    timeoutMs: 25000,
+    headers,
+    body: JSON.stringify({
+      fileHash: `audio_${fileHash}`,
       mimeType: cleanMime,
-    };
-  } catch {
-    // Fall through to Cloudinary if configured
+      fileName: fileName || `audio_${fileHash}.${ext}`,
+      scope: 'public',
+      base64Data,
+      isThumbnail: false,
+    }),
+  });
+  if (resp.ok) {
+    const data = await resp.json().catch(() => ({}));
+    if (data?.url) {
+      return {
+        url: String(data.url),
+        storagePath: String(data.storagePath || `uploads/media/audio_${fileHash}.${ext}`),
+        fileHash,
+        durationSeconds,
+        fileSizeBytes: blob.size,
+        mimeType: cleanMime,
+      };
+    }
   }
 
-  // 3) Fallback: Cloudinary (raw/video resource endpoint without image transforms)
   const cloudName = (cloudinaryConfig?.cloudName || '').trim();
   const uploadPreset = (cloudinaryConfig?.uploadPreset || '').trim();
   if (cloudName && uploadPreset) {
     const formData = new FormData();
     formData.append('file', blob, `audio_${fileHash}.${ext}`);
     formData.append('upload_preset', uploadPreset);
-    const resp = await fetchWithTimeout(`https://api.cloudinary.com/v1_1/${cloudName}/video/upload`, {
+    const cdnResp = await fetchWithTimeout(`https://api.cloudinary.com/v1_1/${cloudName}/video/upload`, {
       method: 'POST',
       timeoutMs: 25000,
       body: formData,
     });
-    if (resp.ok) {
-      const data = await resp.json();
+    if (cdnResp.ok) {
+      const data = await cdnResp.json();
       if (data?.secure_url) {
         return {
           url: String(data.secure_url),
@@ -1365,42 +1190,20 @@ export async function uploadRitualAudioBlob(params: {
     }
   }
 
-  throw new Error('تعذر رفع التسجيل الصوتي إلى الخادم أو التخزين السحابي. يرجى المحاولة مرة أخرى.');
+  throw new Error('تعذر رفع التسجيل الصوتي إلى الخادم الآمن. يرجى المحاولة مرة أخرى.');
 }
 
 export async function deleteRitualAudioFile(storagePath?: string): Promise<void> {
   if (!storagePath) return;
   try {
-    if (storagePath.startsWith('uploads/media/')) {
-      let bearer = '';
-      try {
-        const { auth } = await import('./firebase');
-        bearer = (await auth.currentUser?.getIdToken().catch(() => '')) || '';
-      } catch {
-        // ignore
-      }
-      if (!bearer && typeof window !== 'undefined') {
-        try {
-          const sess = window.localStorage.getItem('qaem_admin_session_token') || '';
-          if (sess.startsWith('qaem_sess_')) bearer = sess;
-        } catch {
-          // ignore
-        }
-      }
-      await fetchWithTimeout('/api/media/delete', {
-        method: 'POST',
-        timeoutMs: 6000,
-        headers: {
-          'Content-Type': 'application/json',
-          ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
-        },
-        body: JSON.stringify({ storagePath }),
-      });
-    } else if (storagePath.startsWith('alqaem_audio/')) {
-      await deleteObject(storageRef(storage, storagePath));
-    }
+    const headers = await getAdminAuthHeaders();
+    await fetchWithTimeout(resolveApiUrl('/api/media/delete'), {
+      method: 'POST',
+      timeoutMs: 6000,
+      headers,
+      body: JSON.stringify({ storagePath }),
+    });
   } catch {
     // Ignore cleanup errors gracefully
   }
 }
-

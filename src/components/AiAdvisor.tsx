@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Sparkles,
   Send,
@@ -43,7 +43,53 @@ const SUGGESTED_QUESTIONS = [
   'ما خطة سير رحلة الحج في يوم التروية وعرفة؟',
 ];
 
-export const AiAdvisor: React.FC<AiAdvisorProps> = ({
+const ChatMessageItem = memo<{ msg: Message }>(({ msg }) => (
+  <div className={`flex items-start gap-3 ${msg.role === 'user' ? 'flex-row-reverse' : ''}`}>
+    <div
+      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+        msg.role === 'user'
+          ? 'bg-amber-500 text-slate-950 font-bold'
+          : msg.status === 'blocked_security'
+          ? 'bg-rose-50 dark:bg-rose-950 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-500/30'
+          : 'bg-amber-50 dark:bg-slate-800 text-amber-700 dark:text-amber-400 border border-amber-500/30 dark:border-slate-700'
+      }`}
+    >
+      {msg.role === 'user' ? <User className="w-5 h-5" /> : <Bot className="w-5 h-5" />}
+    </div>
+    <div className="max-w-xl space-y-2">
+      <div
+        className={`rounded-2xl px-5 py-3.5 text-sm leading-relaxed whitespace-pre-line ${
+          msg.role === 'user'
+            ? 'bg-amber-500 text-slate-950 font-medium rounded-tl-none shadow-sm'
+            : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white rounded-tr-none shadow-sm'
+        }`}
+      >
+        {msg.content.replace(/\*\*/g, '')}
+      </div>
+
+      {msg.role === 'model' && msg.sources && msg.sources.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 px-1">
+          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-500 dark:text-slate-400">
+            <BookOpen className="w-3 h-3 text-amber-600 dark:text-amber-500" />
+            <span>المصادر المعتمدة:</span>
+          </span>
+          {msg.sources.map((src, sIdx) => (
+            <span
+              key={`${src.title}-${sIdx}`}
+              className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-50 dark:bg-slate-800/80 text-amber-800 dark:text-amber-300 border border-amber-500/30 dark:border-slate-700"
+              title={src.url || ''}
+            >
+              {src.title}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  </div>
+));
+ChatMessageItem.displayName = 'ChatMessageItem';
+
+export const AiAdvisor: React.FC<AiAdvisorProps> = memo(({
   packages = [],
   pilgrims = [],
   campaignSettings,
@@ -79,6 +125,8 @@ export const AiAdvisor: React.FC<AiAdvisorProps> = ({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [missingKeyNotice, setMissingKeyNotice] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesRef = useRef<Message[]>(messages);
+  messagesRef.current = messages;
 
   // Sync initial welcome message if settings load asynchronously and user hasn't chatted yet
   useEffect(() => {
@@ -94,7 +142,7 @@ export const AiAdvisor: React.FC<AiAdvisorProps> = ({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages, loading]);
 
-  const submitQuestion = async (questionText: string) => {
+  const submitQuestion = useCallback(async (questionText: string) => {
     const trimmed = questionText.trim();
     if (!trimmed || loading || !advisorCfg.enabled) return;
 
@@ -106,12 +154,13 @@ export const AiAdvisor: React.FC<AiAdvisorProps> = ({
 
     setErrorBanner(null);
     setInput('');
-    const historyToSend = messages.slice(1).slice(-6).map((m) => ({
+    const currentMessages = messagesRef.current;
+    const historyToSend = currentMessages.slice(1).slice(-6).map((m) => ({
       role: m.role,
       content: m.content,
     }));
 
-    const nextMessages: Message[] = [...messages, { role: 'user', content: trimmed }];
+    const nextMessages: Message[] = [...currentMessages, { role: 'user', content: trimmed }];
     setMessages(nextMessages);
     setLoading(true);
 
@@ -192,17 +241,17 @@ export const AiAdvisor: React.FC<AiAdvisorProps> = ({
     } finally {
       setLoading(false);
     }
-  };
+  }, [advisorCfg.enabled, advisorCfg.maxQuestionLength, advisorCfg.unavailableMessage, loading, sanitizedPublicPackages, sessionId]);
 
-  const handleSend = async (e: React.FormEvent) => {
+  const handleSend = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
     await submitQuestion(input);
-  };
+  }, [input, submitQuestion]);
 
-  const handleResetChat = () => {
+  const handleResetChat = useCallback(() => {
     setErrorBanner(null);
     setMessages([{ role: 'model', content: welcomeMessage }]);
-  };
+  }, [welcomeMessage]);
 
   return (
     <div className="max-w-4xl mx-auto py-8 sm:py-12 px-4 sm:px-6 text-right" dir="rtl">
@@ -274,52 +323,7 @@ export const AiAdvisor: React.FC<AiAdvisorProps> = ({
         {/* Chat Messages */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 bg-slate-50/50 dark:bg-slate-950/50">
           {messages.map((msg, index) => (
-            <div
-              key={index}
-              className={`flex items-start gap-3 ${msg.role === 'user' ? 'flex-row-reverse' : ''}`}
-            >
-              <div
-                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                  msg.role === 'user'
-                    ? 'bg-amber-500 text-slate-950 font-bold'
-                    : msg.status === 'blocked_security'
-                    ? 'bg-rose-50 dark:bg-rose-950 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-500/30'
-                    : 'bg-amber-50 dark:bg-slate-800 text-amber-700 dark:text-amber-400 border border-amber-500/30 dark:border-slate-700'
-                }`}
-              >
-                {msg.role === 'user' ? <User className="w-5 h-5" /> : <Bot className="w-5 h-5" />}
-              </div>
-              <div className="max-w-xl space-y-2">
-                <div
-                  className={`rounded-2xl px-5 py-3.5 text-sm leading-relaxed whitespace-pre-line ${
-                    msg.role === 'user'
-                      ? 'bg-amber-500 text-slate-950 font-medium rounded-tl-none shadow-sm'
-                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white rounded-tr-none shadow-sm'
-                  }`}
-                >
-                  {msg.content.replace(/\*\*/g, '')}
-                </div>
-
-                {/* Official Sources Attribution */}
-                {msg.role === 'model' && msg.sources && msg.sources.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 px-1">
-                    <span className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-500 dark:text-slate-400">
-                      <BookOpen className="w-3 h-3 text-amber-600 dark:text-amber-500" />
-                      <span>المصادر المعتمدة:</span>
-                    </span>
-                    {msg.sources.map((src, sIdx) => (
-                      <span
-                        key={`${src.title}-${sIdx}`}
-                        className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-50 dark:bg-slate-800/80 text-amber-800 dark:text-amber-300 border border-amber-500/30 dark:border-slate-700"
-                        title={src.url || ''}
-                      >
-                        {src.title}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
+            <ChatMessageItem key={index} msg={msg} />
           ))}
           {loading && (
             <div className="flex items-center gap-3">
@@ -373,4 +377,5 @@ export const AiAdvisor: React.FC<AiAdvisorProps> = ({
       </div>
     </div>
   );
-};
+});
+AiAdvisor.displayName = 'AiAdvisor';

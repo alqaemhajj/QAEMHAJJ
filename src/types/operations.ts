@@ -101,10 +101,17 @@ export interface OperationalHotel {
 }
 
 export interface AllocationLockRecord {
-  id: string; // deterministic key: bus_{busKey}_seat_{seat} | flight_{flightId}_seat_{seat} | room_{location}_{roomKey}
-  resourceType: 'bus_seat' | 'flight_seat' | 'hotel_room';
+  id: string; // deterministic key: bus_{busKey}_seat_{seat} | bus_pool_{busKey} | flight_{flightId}_seat_{seat} | flight_{flightId}_ticket_{ticket} | room_{location}_{hotelId}_{roomKey} | group_pool_{groupKey}
+  resourceType:
+    | 'bus_seat'
+    | 'bus_pool'
+    | 'flight_seat'
+    | 'flight_ticket'
+    | 'hotel_room'
+    | 'group_pool';
   resourceKey: string;
   holderPilgrimIds: string[];
+  holderStays?: Record<string, { checkInDate?: string; checkOutDate?: string }>;
   capacity: number;
   updatedAt: string;
   updatedBy: string;
@@ -118,13 +125,26 @@ export interface OperationsConflictResult {
     | 'SEAT_OUT_OF_RANGE'
     | 'PILGRIM_DUPLICATE_SEAT'
     | 'AIR_PILGRIM_ON_BUS'
+    | 'BUS_PILGRIM_ON_FLIGHT'
     | 'FLIGHT_SEAT_TAKEN'
     | 'FLIGHT_TICKET_DUPLICATE'
     | 'ROOM_CAPACITY_EXCEEDED'
     | 'ROOM_DATE_CONFLICT'
+    | 'INVALID_DATE_RANGE'
+    | 'GENDER_MISMATCH'
     | 'GROUP_CAPACITY_EXCEEDED'
+    | 'PACKAGE_COMPATIBILITY_MISMATCH'
+    | 'CONCURRENT_EDIT_CONFLICT'
+    | 'PILGRIM_INACTIVE'
     | 'PERMISSION_DENIED';
   message?: string;
+}
+
+export interface BulkImportCellError {
+  rowIndex: number;
+  column: string;
+  columnLabel: string;
+  reason: string;
 }
 
 export interface BulkImportRowPreview {
@@ -141,8 +161,12 @@ export interface BulkImportRowPreview {
   roomNumberMakkah?: string;
   roomNumberMadinah?: string;
   roomNumberMina?: string;
+  checkInDate?: string;
+  checkOutDate?: string;
+  departureDate?: string;
   status: 'valid' | 'error';
   errors: string[];
+  cellErrors: BulkImportCellError[];
   warnings: string[];
 }
 

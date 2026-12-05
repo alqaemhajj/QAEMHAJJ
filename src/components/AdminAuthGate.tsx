@@ -20,41 +20,39 @@ import {
   Loader2,
 } from 'lucide-react';
 import { AdminUser, CampaignSettings } from '../types';
-import { getDocuments, recordActivityLog, setDocument, updateDocument } from '../lib/db';
+import {
+  staffForcePasswordChangeApi,
+  staffGoogleLoginApi,
+  staffLoginApi,
+  staffTotpSetupConfirmApi,
+  staffTotpSetupInitApi,
+  staffTotpVerifyApi,
+} from '../lib/adminApiClient';
 import { safeStorage } from '../utils/safeStorage';
 import {
-  hashPasswordSecure,
   normalizePinInput,
   validateStrongPassword,
-  verifyPasswordSecure,
 } from '../utils/pinAuth';
 import {
-  buildOtpAuthUri,
   formatTotpSecretForDisplay,
   generateTotpQrDataUrl,
-  generateTotpSecret,
   normalizeOtpDigits,
-  verifyTotpCode,
 } from '../utils/totpAuth';
 import {
   checkAuthLockout,
   clearAuthLockout,
   formatCountdownMMSS,
   MAX_FAILED_AUTH_ATTEMPTS,
-  recordFailedAuthAttempt,
 } from '../utils/authSecurity';
 import {
-  DEFAULT_ROLE_PERMISSIONS,
   isSuperAdminGoogleEmail,
-  isSuperAdminUser,
   migrateAdminUserRecord,
   SUPER_ADMIN_GOOGLE_EMAIL,
 } from '../utils/rbac';
 import {
+  computeDeviceFingerprint,
   detectDeviceEnvironment,
-  recordNewDeviceSecurityAlert,
-  registerTrustedDeviceForUser,
-  verifyCurrentDeviceTrust,
+  getLocalTrustedToken,
 } from '../utils/trustedDevices';
 import {
   getLocalBiometricBindings,
@@ -103,6 +101,7 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
 
   // 2FA setup & verification state
   const [pendingUser, setPendingUser] = useState<AdminUser | null>(null);
+  const [pendingChallengeToken, setPendingChallengeToken] = useState('');
   const [pendingLoginMethod, setPendingLoginMethod] = useState<'google_2fa' | 'password_2fa'>('password_2fa');
   const [setupSecret, setSetupSecret] = useState('');
   const [setupQrDataUrl, setSetupQrDataUrl] = useState('');
@@ -124,6 +123,35 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
   const [lockoutSecondsLeft, setLockoutSecondsLeft] = useState<number>(0);
   const [remainingAttemptsWarn, setRemainingAttemptsWarn] = useState<number | null>(null);
 
+  const persistLocalTrustedToken = (
+    user: Pick<AdminUser, 'id' | 'email' | 'username'>,
+    rawToken?: string,
+    deviceId?: string
+  ) => {
+    if (!rawToken) return;
+    if (user.id) {
+      safeStorage.setItem(`qaem_td_token_v1_${user.id}`, rawToken);
+      if (deviceId) safeStorage.setItem(`qaem_td_id_v1_${user.id}`, deviceId);
+    }
+    const emailKey = (user.email || user.username || '').trim().toLowerCase();
+    if (emailKey) {
+      safeStorage.setItem(`qaem_td_token_email_${emailKey}`, rawToken);
+    }
+  };
+
+  const resolveLocalDeviceTokenForIdentifier = (identifier: string, fallbackUserId?: string): string | null => {
+    const clean = (identifier || '').trim().toLowerCase();
+    if (clean) {
+      const byEmail = safeStorage.getItem(`qaem_td_token_email_${clean}`);
+      if (byEmail) return byEmail;
+    }
+    if (fallbackUserId) {
+      const byId = getLocalTrustedToken(fallbackUserId);
+      if (byId) return byId;
+    }
+    return null;
+  };
+
   // Load locally bound WebAuthn biometric accounts on this trusted device
   useEffect(() => {
     setBiometricBindings(getLocalBiometricBindings());
@@ -131,8 +159,10 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
 
   // If App.tsx detected an existing Google session for Super Admin with optional 2FA enabled, jump to verify_2fa
   useEffect(() => {
-    if (pendingSuperAdmin2FA && pendingSuperAdmin2FA.totpEnabled && pendingSuperAdmin2FA.totpSecret) {
+    if (pendingSuperAdmin2FA && pendingSuperAdmin2FA.totpEnabled) {
+      const storedChallenge = safeStorage.getItem('qaem_pending_2fa_challenge') || '';
       setPendingUser(pendingSuperAdmin2FA);
+      if (storedChallenge) setPendingChallengeToken(storedChallenge);
       setPendingLoginMethod('google_2fa');
       setIsNewDeviceChallenge(true);
       setTrustThisDevice(true);
@@ -166,13 +196,12 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
 
   const isLockedOut = lockoutSecondsLeft > 0;
 
-  const prepareTotpSetupStage = async (user: AdminUser) => {
-    const freshSecret = generateTotpSecret(20);
-    const accountLabel = (user.email || user.username || 'staff@alqaemhajj.com').trim().toLowerCase();
-    const uri = buildOtpAuthUri(accountLabel, freshSecret);
-    const qrUrl = await generateTotpQrDataUrl(uri);
+  const prepareTotpSetupStage = async (user: AdminUser, challengeToken: string) => {
+    const initRes = await staffTotpSetupInitApi({ challengeToken });
+    const qrUrl = await generateTotpQrDataUrl(initRes.otpAuthUri);
     setPendingUser(user);
-    setSetupSecret(freshSecret);
+    setPendingChallengeToken(challengeToken);
+    setSetupSecret(initRes.secret);
     setSetupQrDataUrl(qrUrl);
     setOtpInput('');
     setErrorMsg('');
@@ -184,8 +213,10 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
     if (pendingLoginMethod === 'google_2fa' && onCancelPendingSuperAdmin2FA) {
       await onCancelPendingSuperAdmin2FA();
     }
+    safeStorage.removeItem('qaem_pending_2fa_challenge');
     setStage('login');
     setPendingUser(null);
+    setPendingChallengeToken('');
     setSetupSecret('');
     setSetupQrDataUrl('');
     setOtpInput('');
@@ -217,11 +248,14 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
     setBiometricBusyUserId(binding.userId);
     try {
       const result = await verifyBiometricQuickLogin(binding);
+      if (result.token) {
+        safeStorage.setItem('qaem_admin_session_token', result.token);
+      }
       const normalizedUser = migrateAdminUserRecord(
         result.user,
         campaignSettings.rolePermissionTemplates
       );
-      await clearAuthLockout(binding.userEmail);
+      await clearAuthLockout(binding.userEmail).catch(() => {});
       onAuthSuccess(normalizedUser, 'biometric');
     } catch (err: any) {
       setBiometricBindings(getLocalBiometricBindings());
@@ -255,142 +289,61 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
       // STRICT WHITELIST: ONLY alqaemhajj313@gmail.com is permitted via Google
       if (!isSuperAdminGoogleEmail(normEmail) || cred.user.emailVerified === false) {
         await auth.signOut();
-        await recordActivityLog({
-          adminId: 'blocked-google-auth',
-          adminName: cred.user.displayName || normEmail || 'حساب غير مصرح',
-          username: normEmail || 'unknown',
-          userRole: 'محاولة دخول مرفوضة عبر Google',
-          category: 'الأمان والمصادقة',
-          severity: 'critical',
-          action: 'رفض تسجيل دخول عبر Google لحساب غير مدرج في القائمة البيضاء للمالك الرئيسي',
-          target: `البريد المرفوض: ${normEmail || 'غير معروف'}`,
-          details: `الدخول عبر Google محصور حصرياً بالمالك الرئيسي (${SUPER_ADMIN_GOOGLE_EMAIL}).`,
-        });
         setErrorMsg('عذراً، هذا الحساب غير مصرح له بالدخول عبر Google');
         return;
       }
 
-      // Check lockout for Super Admin (if 2FA was repeatedly failed)
-      const lockCheck = await checkAuthLockout(SUPER_ADMIN_GOOGLE_EMAIL);
-      if (lockCheck.isLocked) {
-        await auth.signOut();
-        setLockoutUntilMs(lockCheck.lockedUntil);
-        setErrorMsg(
-          `تم حظر محاولات الدخول مؤقتاً لمدة 15 دقيقة بسبب تكرار المحاولات الخاطئة. يرجى الانتظار حتى انتهاء المؤقت.`
-        );
-        return;
-      }
+      const [idToken, fingerprint] = await Promise.all([
+        cred.user.getIdToken(),
+        computeDeviceFingerprint(),
+      ]);
+      const localDevToken = resolveLocalDeviceTokenForIdentifier(SUPER_ADMIN_GOOGLE_EMAIL, 'usr-1');
 
-      // Load or bootstrap canonical Super Admin record ('usr-1')
-      const dbAdmins = await getDocuments<AdminUser>('adminUsers', { bypassCache: true });
-      const existingOwner = dbAdmins.find(
-        (u) =>
-          u.id === 'usr-1' ||
-          u.isSuperAdminOwner === true ||
-          isSuperAdminGoogleEmail(u.email) ||
-          isSuperAdminGoogleEmail(u.username)
+      const loginRes = await staffGoogleLoginApi({
+        idToken,
+        deviceToken: localDevToken,
+        deviceFingerprint: fingerprint,
+        deviceName: currentDeviceEnv.deviceName,
+        browserName: currentDeviceEnv.browserName,
+        osName: currentDeviceEnv.osName,
+      });
+
+      const normalizedOwner = migrateAdminUserRecord(
+        loginRes.user,
+        campaignSettings.rolePermissionTemplates
       );
 
-      const nowIso = new Date().toISOString();
-      const baseOwner: AdminUser = existingOwner
-        ? {
-            ...migrateAdminUserRecord(existingOwner, campaignSettings.rolePermissionTemplates),
-            id: existingOwner.id || 'usr-1',
-            username: SUPER_ADMIN_GOOGLE_EMAIL,
-            email: SUPER_ADMIN_GOOGLE_EMAIL,
-            role: 'الإدارة العامة',
-            isSuperAdminOwner: true,
-            status: 'active',
-            sessionVersion: existingOwner.sessionVersion || 1,
-          }
-        : {
-            id: 'usr-1',
-            username: SUPER_ADMIN_GOOGLE_EMAIL,
-            email: SUPER_ADMIN_GOOGLE_EMAIL,
-            pin: '',
-            fullName: cred.user.displayName || 'المالك الرئيسي — الإدارة العامة للقافلة',
-            role: 'الإدارة العامة',
-            isSuperAdminOwner: true,
-            status: 'active',
-            mustChangePassword: false,
-            totpEnabled: false,
-            sessionVersion: 1,
-            assignedSeason: 'موسم 1448هـ',
-            assignedCaravan: 'جميع القوافل والأفواج',
-            detailedPermissions: DEFAULT_ROLE_PERMISSIONS['الإدارة العامة'],
-            permissions: {
-              managePilgrims: true,
-              manageAnnouncements: true,
-              managePackages: true,
-              manageStaff: true,
-              manageFinance: true,
-              manageReligiousGuide: true,
-              manageTravelKit: true,
-              manageNotifications: true,
-              manageGifts: true,
-              manageCultural: true,
-            },
-            createdAt: nowIso.split('T')[0],
-          };
-
-      // Persist/update owner record cleanly
-      await setDocument(
-        'adminUsers',
-        baseOwner.id,
-        {
-          ...baseOwner,
-          lastLoginAt: nowIso,
-          updatedAt: nowIso,
-        },
-        { forceWrite: true }
-      ).catch(() => {});
-
-      // If Super Admin voluntarily enabled optional 2FA, check if this device is already trusted first
-      if (baseOwner.totpEnabled && baseOwner.totpSecret) {
-        const trustedDevice = await verifyCurrentDeviceTrust(baseOwner.id);
-        if (trustedDevice) {
-          await clearAuthLockout(SUPER_ADMIN_GOOGLE_EMAIL);
-          await recordActivityLog({
-            adminId: baseOwner.id,
-            adminName: baseOwner.fullName,
-            username: SUPER_ADMIN_GOOGLE_EMAIL,
-            userRole: 'الإدارة العامة (المالك الرئيسي)',
-            category: 'تسجيل دخول / خروج',
-            action: `تسجيل دخول مباشر للمالك الرئيسي من جهاز موثوق (${trustedDevice.deviceName})`,
-            target: `الحساب: ${SUPER_ADMIN_GOOGLE_EMAIL}`,
-            details: 'تم التحقق من بصمة ورمز الجهاز الموثوق وتجاوز خطوة 2FA تلقائياً.',
-          });
-          onAuthSuccess({ ...baseOwner, lastLoginAt: nowIso }, 'trusted_device');
-          return;
-        }
-
-        void recordNewDeviceSecurityAlert(baseOwner);
-        setPendingUser(baseOwner);
+      if (loginRes.step === 'totp_verify' && loginRes.challengeToken) {
+        safeStorage.setItem('qaem_pending_2fa_challenge', loginRes.challengeToken);
+        setPendingChallengeToken(loginRes.challengeToken);
+        setPendingUser(normalizedOwner);
         setPendingLoginMethod('google_2fa');
-        setIsNewDeviceChallenge(true);
+        setIsNewDeviceChallenge(Boolean(loginRes.isNewUntrustedDevice));
         setTrustThisDevice(true);
         setOtpInput('');
-        setInfoMsg('حساب المالك محمي بالتحقق بخطوتين (2FA) وهذا جهاز غير موثوق. يرجى إدخال الرمز المكون من 6 أرقام من تطبيق المصادقة.');
+        setInfoMsg(
+          'حساب المالك محمي بالتحقق بخطوتين (2FA) وهذا جهاز غير موثوق. يرجى إدخال الرمز المكون من 6 أرقام من تطبيق المصادقة.'
+        );
         setStage('verify_2fa');
         return;
       }
 
-      await clearAuthLockout(SUPER_ADMIN_GOOGLE_EMAIL);
-      await recordActivityLog({
-        adminId: baseOwner.id,
-        adminName: baseOwner.fullName,
-        username: SUPER_ADMIN_GOOGLE_EMAIL,
-        userRole: 'الإدارة العامة (المالك الرئيسي)',
-        category: 'تسجيل دخول / خروج',
-        action: 'تسجيل دخول ناجح للمالك الرئيسي عبر حساب Google المعتمد',
-        target: `الحساب: ${SUPER_ADMIN_GOOGLE_EMAIL}`,
-        details: 'تم التحقق من القائمة البيضاء الصارمة للمالك الرئيسي.',
-      });
-
-      onAuthSuccess({ ...baseOwner, lastLoginAt: nowIso }, 'google');
+      if (loginRes.token) {
+        safeStorage.setItem('qaem_admin_session_token', loginRes.token);
+      }
+      onAuthSuccess(
+        normalizedOwner,
+        loginRes.trustedDeviceMatched ? 'trusted_device' : 'google'
+      );
     } catch (err: any) {
       const errCode = err?.code || '';
-      if (errCode === 'auth/popup-closed-by-user' || errCode === 'auth/cancelled-popup-request') {
+      if (err?.status === 423) {
+        if (err?.payload?.lockedUntil) setLockoutUntilMs(Number(err.payload.lockedUntil));
+        setErrorMsg(
+          err?.message ||
+            'تم حظر محاولات الدخول مؤقتاً لمدة 15 دقيقة بسبب تكرار المحاولات الخاطئة.'
+        );
+      } else if (errCode === 'auth/popup-closed-by-user' || errCode === 'auth/cancelled-popup-request') {
         setErrorMsg('تم إغلاق نافذة تسجيل الدخول عبر Google قبل إتمام المصادقة.');
       } else if (errCode === 'auth/operation-not-allowed') {
         setErrorMsg('خاصية تسجيل الدخول عبر Google غير مفعّلة حالياً في إعدادات Firebase (auth/operation-not-allowed).');
@@ -399,7 +352,7 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
       } else if (errCode === 'auth/popup-blocked') {
         setErrorMsg('تم حظر النافذة المنبثقة من المتصفح. يرجى السماح بالنوافذ المنبثقة لهذا الموقع والمحاولة مجدداً.');
       } else {
-        setErrorMsg('تعذر إتمام تسجيل الدخول عبر Google. يرجى المحاولة مرة أخرى.');
+        setErrorMsg(err?.message || 'تعذر إتمام تسجيل الدخول عبر Google. يرجى المحاولة مرة أخرى.');
       }
     } finally {
       setIsSubmitting(false);
@@ -407,7 +360,7 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
   };
 
   // =========================================================================
-  // 2. STAFF EMAIL + PASSWORD LOGIN (No public sign-up, brute-force protected)
+  // 2. STAFF EMAIL + PASSWORD LOGIN (Server-Verified — Zero Client Secret Leak)
   // =========================================================================
   const handleStaffPasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -428,112 +381,38 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
       return;
     }
 
-    // Super Admin owner account uses Google Sign-in exclusively unless a password was explicitly set
     setIsSubmitting(true);
     try {
-      // Step 1: Check 15-minute brute-force lockout BEFORE verifying credentials
-      const lockCheck = await checkAuthLockout(cleanEmail);
-      if (lockCheck.isLocked) {
-        setLockoutUntilMs(lockCheck.lockedUntil);
-        setErrorMsg('تم حظر تسجيل الدخول مؤقتاً لمدة 15 دقيقة بسبب 5 محاولات خاطئة متتالية.');
-        return;
-      }
+      const fingerprint = await computeDeviceFingerprint();
+      const matchedHint = adminUsers.find(
+        (u) =>
+          (u.email || '').trim().toLowerCase() === cleanEmail ||
+          (u.username || '').trim().toLowerCase() === cleanEmail
+      );
+      const localDevToken = resolveLocalDeviceTokenForIdentifier(cleanEmail, matchedHint?.id);
 
-      // Step 2: Load fresh adminUsers from Firestore (bypass cache to detect instant freeze/updates)
-      const dbAdmins = await getDocuments<AdminUser>('adminUsers', { bypassCache: true });
-      const mergedMap = new Map<string, AdminUser>();
-      for (const u of dbAdmins) {
-        if (u?.id) mergedMap.set(u.id, u);
-      }
-      for (const u of adminUsers) {
-        if (u?.id && !mergedMap.has(u.id)) mergedMap.set(u.id, u);
-      }
-      const allUsers = Array.from(mergedMap.values());
-
-      const matched = allUsers.find((u) => {
-        const uUsername = (u.username || '').trim().toLowerCase();
-        const uEmail = (u.email || '').trim().toLowerCase();
-        return uUsername === cleanEmail || uEmail === cleanEmail;
+      const res = await staffLoginApi({
+        identifier: cleanEmail,
+        password: rawPassword,
+        enforceInteractiveGates: true,
+        deviceToken: localDevToken,
+        deviceFingerprint: fingerprint,
+        deviceName: currentDeviceEnv.deviceName,
+        browserName: currentDeviceEnv.browserName,
+        osName: currentDeviceEnv.osName,
       });
 
-      if (!matched) {
-        const failRes = await recordFailedAuthAttempt(cleanEmail, 'password');
-        if (failRes.isLocked) {
-          setLockoutUntilMs(failRes.lockedUntil);
-          setRemainingAttemptsWarn(0);
-          setErrorMsg('تم تعليق الدخول مؤقتاً لمدة 15 دقيقة بعد 5 محاولات فاشلة متتالية.');
-        } else {
-          setRemainingAttemptsWarn(failRes.remainingAttempts);
-          setErrorMsg('البريد الإلكتروني أو كلمة المرور غير صحيحة.');
-        }
-        return;
-      }
-
-      // Reject Google-only Super Admin trying password login when no password hash is set
-      if (isSuperAdminUser(matched) && !matched.pin) {
-        setErrorMsg(
-          `حساب المالك الرئيسي (${SUPER_ADMIN_GOOGLE_EMAIL}) مخصص للدخول الآمن عبر زر Google بالأعلى فقط.`
-        );
-        return;
-      }
-
-      // Step 3: Instant suspension / freeze check
-      if (matched.status === 'suspended') {
-        await recordActivityLog({
-          adminId: matched.id,
-          adminName: matched.fullName,
-          username: matched.username,
-          userRole: matched.role,
-          category: 'الأمان والمصادقة',
-          severity: 'warning',
-          action: 'منع محاولة دخول لحساب موظف مجمد / موقوف',
-          target: `الحساب الموقوف: ${matched.fullName} (${cleanEmail})`,
-          details: 'الحساب معطل حالياً من قِبل المالك الرئيسي.',
-        });
-        setErrorMsg('عذراً، تم إيقاف وتجميد هذا الحساب من قِبل المالك الرئيسي للنظام.');
-        return;
-      }
-
-      // Step 4: Verify hashed password (PBKDF2-SHA256 or legacy SHA-256)
-      const passwordOk = await verifyPasswordSecure(matched.pin, rawPassword);
-      if (!passwordOk) {
-        const failRes = await recordFailedAuthAttempt(cleanEmail, 'password', {
-          fullName: matched.fullName,
-          role: matched.role,
-        });
-        if (failRes.isLocked) {
-          setLockoutUntilMs(failRes.lockedUntil);
-          setRemainingAttemptsWarn(0);
-          setErrorMsg('تم حظر تسجيل الدخول مؤقتاً لمدة 15 دقيقة بعد 5 محاولات فاشلة متتالية.');
-        } else {
-          setRemainingAttemptsWarn(failRes.remainingAttempts);
-          setErrorMsg('البريد الإلكتروني أو كلمة المرور غير صحيحة.');
-        }
-        return;
-      }
-
-      // Password verified -> migrate role metadata cleanly & obtain signed server session token
-      fetch('/api/admin/session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: cleanEmail, password: rawPassword }),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (data?.token) {
-            safeStorage.setItem('qaem_admin_session_token', String(data.token));
-          }
-        })
-        .catch(() => {});
-
-      const normalizedUser = migrateAdminUserRecord(matched, campaignSettings.rolePermissionTemplates);
+      const normalizedUser = migrateAdminUserRecord(
+        res.user,
+        campaignSettings.rolePermissionTemplates
+      );
       setRemainingAttemptsWarn(null);
       setPendingLoginMethod('password_2fa');
       setPendingUser(normalizedUser);
       setTempPasswordUsed(rawPassword);
 
-      // Step 5: Mandatory first-login password change gate
-      if (normalizedUser.mustChangePassword) {
+      if (res.step === 'force_password_change' && res.challengeToken) {
+        setPendingChallengeToken(res.challengeToken);
         setNewPassword('');
         setConfirmNewPassword('');
         setInfoMsg('يرجى تعيين كلمة مرور قوية خاصة بك بدلاً من كلمة المرور المؤقتة قبل المتابعة.');
@@ -541,58 +420,58 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
         return;
       }
 
-      // Step 6: Mandatory 2FA (TOTP) gate for all staff accounts
-      if (!normalizedUser.totpEnabled || !normalizedUser.totpSecret) {
+      if (res.step === 'totp_setup' && res.challengeToken) {
         setTrustThisDevice(true);
-        await prepareTotpSetupStage(normalizedUser);
+        await prepareTotpSetupStage(normalizedUser, res.challengeToken);
         return;
       }
 
-      // Step 7: Trusted Device Check — frictionless 2FA bypass on verified trusted device
-      const trustedDevice = await verifyCurrentDeviceTrust(normalizedUser.id);
-      if (trustedDevice) {
-        const nowIso = new Date().toISOString();
-        await updateDocument(
-          'adminUsers',
-          normalizedUser.id,
-          { lastLoginAt: nowIso },
-          { forceWrite: true }
-        ).catch(() => {});
-        await clearAuthLockout(cleanEmail);
-        await recordActivityLog({
-          adminId: normalizedUser.id,
-          adminName: normalizedUser.fullName,
-          username: cleanEmail,
-          userRole: normalizedUser.role,
-          category: 'تسجيل دخول / خروج',
-          action: `تسجيل دخول مباشر للموظف من جهاز موثوق (${trustedDevice.deviceName})`,
-          target: `الموظف: ${normalizedUser.fullName} (${cleanEmail})`,
-          details: 'تم التحقق من كلمة المرور ومطابقة بصمة ورمز الجهاز الموثوق — تم تجاوز 2FA تلقائياً.',
-        });
-        onAuthSuccess({ ...normalizedUser, lastLoginAt: nowIso }, 'trusted_device');
+      if (res.step === 'totp_verify' && res.challengeToken) {
+        setPendingChallengeToken(res.challengeToken);
+        setIsNewDeviceChallenge(Boolean(res.isNewUntrustedDevice));
+        setTrustThisDevice(true);
+        setOtpInput('');
+        setInfoMsg(
+          'تم رصد تسجيل دخول من جهاز جديد غير موثوق. أدخل الرمز المكون من 6 أرقام من تطبيق المصادقة للمتابعة.'
+        );
+        setStage('verify_2fa');
         return;
       }
 
-      // Step 8: Unrecognized / New Device -> strictly enforce 2FA + record New Device Security Alert
-      void recordNewDeviceSecurityAlert(normalizedUser);
-      setIsNewDeviceChallenge(true);
-      setTrustThisDevice(true);
-      setOtpInput('');
-      setInfoMsg('تم رصد تسجيل دخول من جهاز جديد غير موثوق. أدخل الرمز المكون من 6 أرقام من تطبيق المصادقة للمتابعة.');
-      setStage('verify_2fa');
+      if (res.token) {
+        safeStorage.setItem('qaem_admin_session_token', res.token);
+      }
+      onAuthSuccess(
+        normalizedUser,
+        res.trustedDeviceMatched ? 'trusted_device' : 'password_2fa'
+      );
+    } catch (err: any) {
+      if (err?.status === 423) {
+        if (err?.payload?.lockedUntil) setLockoutUntilMs(Number(err.payload.lockedUntil));
+        setRemainingAttemptsWarn(0);
+        setErrorMsg(
+          err?.message ||
+            'تم حظر تسجيل الدخول مؤقتاً لمدة 15 دقيقة بعد 5 محاولات فاشلة متتالية.'
+        );
+      } else {
+        if (typeof err?.payload?.remainingAttempts === 'number') {
+          setRemainingAttemptsWarn(err.payload.remainingAttempts);
+        }
+        setErrorMsg(err?.message || 'البريد الإلكتروني أو كلمة المرور غير صحيحة.');
+      }
     } finally {
       setIsSubmitting(false);
     }
   };
 
   // =========================================================================
-  // 3. MANDATORY FIRST-LOGIN STRONG PASSWORD CHANGE
+  // 3. MANDATORY FIRST-LOGIN STRONG PASSWORD CHANGE (Server-Hashed)
   // =========================================================================
   const strengthReport = validateStrongPassword(newPassword);
 
   const handleForcedPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pendingUser || isSubmitting) return;
+    if (!pendingUser || !pendingChallengeToken || isSubmitting) return;
     setErrorMsg('');
 
     if (!strengthReport.isValid) {
@@ -610,82 +489,47 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
 
     setIsSubmitting(true);
     try {
-      // Re-verify account wasn't suspended in the meantime
-      const freshDocs = await getDocuments<AdminUser>('adminUsers', { bypassCache: true });
-      const liveRec = freshDocs.find((u) => u.id === pendingUser.id);
-      if (liveRec?.status === 'suspended') {
-        await resetToLogin();
-        setErrorMsg('تم إيقاف حسابك من قِبل المالك الرئيسي للنظام.');
-        return;
-      }
-
-      const nowIso = new Date().toISOString();
-      const newHash = await hashPasswordSecure(newPassword);
-      const updatedUser: AdminUser = {
-        ...pendingUser,
-        pin: newHash,
-        mustChangePassword: false,
-        passwordChangedAt: nowIso,
-        updatedAt: nowIso,
-      };
-
-      await updateDocument(
-        'adminUsers',
-        updatedUser.id,
-        {
-          pin: newHash,
-          mustChangePassword: false,
-          passwordChangedAt: nowIso,
-          updatedAt: nowIso,
-        },
-        { forceWrite: true }
-      );
-
-      await recordActivityLog({
-        adminId: updatedUser.id,
-        adminName: updatedUser.fullName,
-        username: updatedUser.email || updatedUser.username,
-        userRole: updatedUser.role,
-        category: 'الأمان والمصادقة',
-        action: 'تعيين كلمة مرور قوية جديدة بنجاح (تغيير إجباري عند أول تسجيل دخول)',
-        target: `الموظف: ${updatedUser.fullName} (${updatedUser.email || updatedUser.username})`,
+      const res = await staffForcePasswordChangeApi({
+        challengeToken: pendingChallengeToken,
+        newPassword,
       });
 
+      const updatedUser = migrateAdminUserRecord(
+        res.user,
+        campaignSettings.rolePermissionTemplates
+      );
       setPendingUser(updatedUser);
       setNewPassword('');
       setConfirmNewPassword('');
       setTempPasswordUsed('');
 
-      // Next mandatory gate: 2FA Setup or Verify
-      if (!updatedUser.totpEnabled || !updatedUser.totpSecret) {
-        await prepareTotpSetupStage(updatedUser);
-      } else {
+      const nextChallenge = res.challengeToken || pendingChallengeToken;
+      setPendingChallengeToken(nextChallenge);
+
+      if (res.step === 'totp_setup') {
+        await prepareTotpSetupStage(updatedUser, nextChallenge);
+      } else if (res.step === 'totp_verify') {
         setOtpInput('');
         setInfoMsg('تم تحديث كلمة المرور بنجاح. أدخل الآن رمز التحقق بخطوتين (6 أرقام).');
         setStage('verify_2fa');
+      } else if (res.token) {
+        safeStorage.setItem('qaem_admin_session_token', res.token);
+        onAuthSuccess(updatedUser, 'password_2fa');
       }
-    } catch {
-      setErrorMsg('تعذر حفظ كلمة المرور الجديدة. يرجى المحاولة مرة أخرى.');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'تعذر حفظ كلمة المرور الجديدة. يرجى المحاولة مرة أخرى.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
   // =========================================================================
-  // 4. FIRST-TIME 2FA QR SETUP CONFIRMATION
+  // 4. FIRST-TIME 2FA QR SETUP CONFIRMATION (Server-Verified)
   // =========================================================================
   const handleConfirmTotpSetup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pendingUser || !setupSecret || isSubmitting) return;
+    if (!pendingUser || !setupSecret || !pendingChallengeToken || isSubmitting) return;
     setErrorMsg('');
-
-    const accountEmail = (pendingUser.email || pendingUser.username || '').trim().toLowerCase();
-    const lockCheck = await checkAuthLockout(accountEmail);
-    if (lockCheck.isLocked) {
-      setLockoutUntilMs(lockCheck.lockedUntil);
-      setErrorMsg('تم حظر تسجيل الدخول مؤقتاً لمدة 15 دقيقة بسبب تكرار المحاولات الخاطئة.');
-      return;
-    }
 
     const cleanCode = normalizeOtpDigits(otpInput);
     if (cleanCode.length !== 6) {
@@ -695,94 +539,59 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
 
     setIsSubmitting(true);
     try {
-      const valid = await verifyTotpCode(setupSecret, cleanCode);
-      if (!valid) {
-        const failRes = await recordFailedAuthAttempt(accountEmail, 'totp', {
-          fullName: pendingUser.fullName,
-          role: pendingUser.role,
-        });
-        if (failRes.isLocked) {
-          setLockoutUntilMs(failRes.lockedUntil);
-          setStage('login');
-          setErrorMsg('تم حظر الدخول مؤقتاً لمدة 15 دقيقة بعد 5 محاولات خاطئة متتالية.');
-        } else {
-          setRemainingAttemptsWarn(failRes.remainingAttempts);
-          setErrorMsg('رمز التحقق غير صحيح أو منتهي الصلاحية. تأكد من تطابق وقت الهاتف وأعد المحاولة.');
-        }
-        return;
-      }
-
-      // Check account wasn't suspended while setting up 2FA
-      const freshDocs = await getDocuments<AdminUser>('adminUsers', { bypassCache: true });
-      const liveRec = freshDocs.find((u) => u.id === pendingUser.id);
-      if (liveRec?.status === 'suspended') {
-        await resetToLogin();
-        setErrorMsg('تم إيقاف حسابك من قِبل المالك الرئيسي للنظام.');
-        return;
-      }
-
-      const nowIso = new Date().toISOString();
-      const activatedUser: AdminUser = {
-        ...pendingUser,
-        totpEnabled: true,
-        totpSecret: setupSecret,
-        totpConfiguredAt: nowIso,
-        lastLoginAt: nowIso,
-        updatedAt: nowIso,
-        sessionVersion: liveRec?.sessionVersion || pendingUser.sessionVersion || 1,
-      };
-
-      await updateDocument(
-        'adminUsers',
-        activatedUser.id,
-        {
-          totpEnabled: true,
-          totpSecret: setupSecret,
-          totpConfiguredAt: nowIso,
-          lastLoginAt: nowIso,
-          updatedAt: nowIso,
-        },
-        { forceWrite: true }
-      );
-
-      await clearAuthLockout(accountEmail);
-      if (trustThisDevice) {
-        await registerTrustedDeviceForUser(activatedUser).catch(() => {});
-      }
-      await recordActivityLog({
-        adminId: activatedUser.id,
-        adminName: activatedUser.fullName,
-        username: accountEmail,
-        userRole: activatedUser.role,
-        category: 'تسجيل دخول / خروج',
-        action: 'تفعيل التحقق بخطوتين (2FA) وربط تطبيق المصادقة + تسجيل دخول ناجح',
-        target: `الموظف: ${activatedUser.fullName} (${accountEmail})`,
-        details: trustThisDevice
-          ? `الدور الوظيفي: ${activatedUser.role} | تم توثيق الجهاز الحالي (${currentDeviceEnv.deviceName}) كجهاز آمن وموثوق.`
-          : `الدور الوظيفي: ${activatedUser.role}`,
+      const fingerprint = await computeDeviceFingerprint();
+      const res = await staffTotpSetupConfirmApi({
+        challengeToken: pendingChallengeToken,
+        secret: setupSecret,
+        code: cleanCode,
+        rememberDevice: trustThisDevice,
+        deviceFingerprint: fingerprint,
+        deviceName: currentDeviceEnv.deviceName,
+        browserName: currentDeviceEnv.browserName,
+        osName: currentDeviceEnv.osName,
+        deviceType: currentDeviceEnv.deviceType,
       });
 
+      const activatedUser = migrateAdminUserRecord(
+        res.user,
+        campaignSettings.rolePermissionTemplates
+      );
+      if (res.token) {
+        safeStorage.setItem('qaem_admin_session_token', res.token);
+      }
+      if (res.trustedDeviceToken) {
+        persistLocalTrustedToken(activatedUser, res.trustedDeviceToken, res.trustedDeviceId);
+      }
+      safeStorage.removeItem('qaem_pending_2fa_challenge');
       onAuthSuccess(activatedUser, 'password_2fa');
+    } catch (err: any) {
+      if (err?.status === 423) {
+        if (err?.payload?.lockedUntil) setLockoutUntilMs(Number(err.payload.lockedUntil));
+        setStage('login');
+        setErrorMsg(
+          err?.message || 'تم حظر الدخول مؤقتاً لمدة 15 دقيقة بعد 5 محاولات خاطئة متتالية.'
+        );
+      } else {
+        if (typeof err?.payload?.remainingAttempts === 'number') {
+          setRemainingAttemptsWarn(err.payload.remainingAttempts);
+        }
+        setErrorMsg(
+          err?.message ||
+            'رمز التحقق غير صحيح أو منتهي الصلاحية. تأكد من تطابق وقت الهاتف وأعد المحاولة.'
+        );
+      }
     } finally {
       setIsSubmitting(false);
     }
   };
 
   // =========================================================================
-  // 5. SUBSEQUENT LOGIN 2FA VERIFICATION (Staff & Optional Super Admin 2FA)
+  // 5. SUBSEQUENT LOGIN 2FA VERIFICATION (Server-Verified)
   // =========================================================================
   const handleVerifyTotpLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pendingUser || !pendingUser.totpSecret || isSubmitting) return;
+    if (!pendingUser || !pendingChallengeToken || isSubmitting) return;
     setErrorMsg('');
-
-    const accountEmail = (pendingUser.email || pendingUser.username || '').trim().toLowerCase();
-    const lockCheck = await checkAuthLockout(accountEmail);
-    if (lockCheck.isLocked) {
-      setLockoutUntilMs(lockCheck.lockedUntil);
-      setErrorMsg('تم حظر تسجيل الدخول مؤقتاً لمدة 15 دقيقة بسبب تكرار المحاولات الخاطئة.');
-      return;
-    }
 
     const cleanCode = normalizeOtpDigits(otpInput);
     if (cleanCode.length !== 6) {
@@ -792,66 +601,46 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
 
     setIsSubmitting(true);
     try {
-      const valid = await verifyTotpCode(pendingUser.totpSecret, cleanCode);
-      if (!valid) {
-        const failRes = await recordFailedAuthAttempt(accountEmail, 'totp', {
-          fullName: pendingUser.fullName,
-          role: pendingUser.role,
-        });
-        if (failRes.isLocked) {
-          setLockoutUntilMs(failRes.lockedUntil);
-          await resetToLogin();
-          setErrorMsg('تم حظر الدخول مؤقتاً لمدة 15 دقيقة بعد 5 محاولات خاطئة متتالية.');
-        } else {
-          setRemainingAttemptsWarn(failRes.remainingAttempts);
-          setErrorMsg('رمز التحقق بخطوتين غير صحيح. يرجى إدخال الرمز الحالي من تطبيق المصادقة.');
-        }
-        return;
-      }
-
-      // Live re-check for suspension / 2FA reset
-      const freshDocs = await getDocuments<AdminUser>('adminUsers', { bypassCache: true });
-      const liveRec = freshDocs.find((u) => u.id === pendingUser.id);
-      if (liveRec?.status === 'suspended') {
-        await resetToLogin();
-        setErrorMsg('عذراً، تم إيقاف وتجميد هذا الحساب من قِبل المالك الرئيسي للنظام.');
-        return;
-      }
-
-      const nowIso = new Date().toISOString();
-      const finalUser: AdminUser = {
-        ...migrateAdminUserRecord(liveRec || pendingUser, campaignSettings.rolePermissionTemplates),
-        lastLoginAt: nowIso,
-      };
-
-      await updateDocument(
-        'adminUsers',
-        finalUser.id,
-        { lastLoginAt: nowIso },
-        { forceWrite: true }
-      ).catch(() => {});
-
-      await clearAuthLockout(accountEmail);
-      if (trustThisDevice) {
-        await registerTrustedDeviceForUser(finalUser).catch(() => {});
-      }
-      await recordActivityLog({
-        adminId: finalUser.id,
-        adminName: finalUser.fullName,
-        username: accountEmail,
-        userRole: finalUser.role,
-        category: 'تسجيل دخول / خروج',
-        action:
-          pendingLoginMethod === 'google_2fa'
-            ? 'تسجيل دخول ناجح للمالك الرئيسي (Google + التحقق بخطوتين 2FA)'
-            : 'تسجيل دخول ناجح للموظف (كلمة المرور + التحقق بخطوتين 2FA)',
-        target: `المستخدم: ${finalUser.fullName} (${accountEmail})`,
-        details: trustThisDevice
-          ? `الدور الوظيفي: ${finalUser.role} | تم توثيق الجهاز (${currentDeviceEnv.deviceName}) كجهاز موثوق.`
-          : `الدور الوظيفي: ${finalUser.role}`,
+      const fingerprint = await computeDeviceFingerprint();
+      const res = await staffTotpVerifyApi({
+        challengeToken: pendingChallengeToken,
+        code: cleanCode,
+        rememberDevice: trustThisDevice,
+        deviceFingerprint: fingerprint,
+        deviceName: currentDeviceEnv.deviceName,
+        browserName: currentDeviceEnv.browserName,
+        osName: currentDeviceEnv.osName,
+        deviceType: currentDeviceEnv.deviceType,
       });
 
+      const finalUser = migrateAdminUserRecord(
+        res.user,
+        campaignSettings.rolePermissionTemplates
+      );
+      if (res.token) {
+        safeStorage.setItem('qaem_admin_session_token', res.token);
+      }
+      if (res.trustedDeviceToken) {
+        persistLocalTrustedToken(finalUser, res.trustedDeviceToken, res.trustedDeviceId);
+      }
+      safeStorage.removeItem('qaem_pending_2fa_challenge');
       onAuthSuccess(finalUser, pendingLoginMethod);
+    } catch (err: any) {
+      if (err?.status === 423) {
+        if (err?.payload?.lockedUntil) setLockoutUntilMs(Number(err.payload.lockedUntil));
+        await resetToLogin();
+        setErrorMsg(
+          err?.message || 'تم حظر الدخول مؤقتاً لمدة 15 دقيقة بعد 5 محاولات خاطئة متتالية.'
+        );
+      } else {
+        if (typeof err?.payload?.remainingAttempts === 'number') {
+          setRemainingAttemptsWarn(err.payload.remainingAttempts);
+        }
+        setErrorMsg(
+          err?.message ||
+            'رمز التحقق بخطوتين غير صحيح. يرجى إدخال الرمز الحالي من تطبيق المصادقة.'
+        );
+      }
     } finally {
       setIsSubmitting(false);
     }

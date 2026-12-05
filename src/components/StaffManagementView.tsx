@@ -65,7 +65,7 @@ import {
   SUPER_ADMIN_GOOGLE_EMAIL,
   syncLegacyPermissionsFromDetailed,
 } from '../utils/rbac';
-import { recordActivityLog } from '../lib/db';
+import { recordAuditEvent as recordActivityLog } from '../lib/governanceDb';
 import {
   generateTemporaryPassword,
   hashPasswordSecure,

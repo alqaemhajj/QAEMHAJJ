@@ -21,8 +21,6 @@ import {
   Package,
   Filter,
 } from 'lucide-react';
-import { collection, deleteDoc, doc, getDocs, setDoc } from 'firebase/firestore';
-import { auth, db } from '../lib/firebase';
 import {
   AdminUser,
   AdvisorInquiryLog,
@@ -36,6 +34,8 @@ import {
 import { DEFAULT_ADVISOR_CONFIG } from '../data/initialData';
 import { buildPublicPackagesForAdvisorClient } from '../utils/packageStatus';
 import { fetchWithTimeout } from '../utils/safeFetch';
+import { getAdminAuthHeaders } from '../lib/adminApiClient';
+import { resolveApiUrl, SERVER_API_REQUIRED_ERROR } from '../lib/apiClient';
 
 interface AdvisorAdminManagerProps {
   campaignSettings: CampaignSettings;
@@ -170,41 +170,21 @@ export const AdvisorAdminManager: React.FC<AdvisorAdminManagerProps> = ({
   };
 
   const buildAuthHeaders = async (): Promise<Record<string, string>> => {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    let bearerToken = '';
-    try {
-      const token = await auth.currentUser?.getIdToken();
-      if (token) bearerToken = token;
-    } catch {
-      // ignore token error
-    }
-    if (!bearerToken && typeof window !== 'undefined') {
-      try {
-        const storedSess = window.localStorage.getItem('qaem_admin_session_token') || '';
-        if (storedSess.startsWith('qaem_sess_')) bearerToken = storedSess;
-      } catch {
-        // ignore storage error
-      }
-    }
-    if (bearerToken) {
-      headers['Authorization'] = `Bearer ${bearerToken}`;
-    }
+    const extra: Record<string, string> = {};
     if (currentAdminUser?.username) {
-      headers['X-Admin-Username'] = encodeURIComponent(currentAdminUser.username);
+      extra['X-Admin-Username'] = encodeURIComponent(currentAdminUser.username);
     }
     if (currentAdminUser?.id) {
-      headers['X-Admin-Id'] = encodeURIComponent(currentAdminUser.id);
+      extra['X-Admin-Id'] = encodeURIComponent(currentAdminUser.id);
     }
-    return headers;
+    return getAdminAuthHeaders(extra);
   };
 
   const runSettingsDiagnostic = async () => {
     setDiagResult({ loading: true });
     const started = performance.now();
     try {
-      const resp = await fetchWithTimeout('/settings/campaign?fresh=1', { timeoutMs: 6000 });
+      const resp = await fetchWithTimeout(resolveApiUrl('/settings/campaign?fresh=1'), { timeoutMs: 6000 });
       const latencyMs = Math.round(performance.now() - started);
       const data = await resp.json().catch(() => ({}));
       setDiagResult({
@@ -230,24 +210,19 @@ export const AdvisorAdminManager: React.FC<AdvisorAdminManagerProps> = ({
     setKnowledgeError(null);
     try {
       const headers = await buildAuthHeaders();
-      const resp = await fetchWithTimeout('/api/advisor/knowledge', { headers, timeoutMs: 6000 });
-      if (resp.ok) {
-        const data = await resp.json().catch(() => ({}));
-        if (Array.isArray(data.items)) {
-          setKnowledgeItems(data.items);
-          return;
-        }
+      const resp = await fetchWithTimeout(resolveApiUrl('/api/advisor/knowledge'), {
+        headers,
+        timeoutMs: 6000,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !Array.isArray(data.items)) {
+        throw new Error(data?.error || SERVER_API_REQUIRED_ERROR);
       }
-      // Fallback direct Firestore read if server route is unavailable
-      const snap = await getDocs(collection(db, 'advisor_knowledge'));
-      const list = snap.docs.map((d) => ({
-        ...(d.data() as AdvisorKnowledgeItem),
-        id: d.id,
-      }));
+      const list = [...(data.items as AdvisorKnowledgeItem[])];
       list.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
       setKnowledgeItems(list);
     } catch (err: any) {
-      setKnowledgeError(err?.message || 'تعذر جلب بنك المعلومات');
+      setKnowledgeError(err?.message || SERVER_API_REQUIRED_ERROR);
     } finally {
       setLoadingKnowledge(false);
     }
@@ -257,21 +232,19 @@ export const AdvisorAdminManager: React.FC<AdvisorAdminManagerProps> = ({
     setLoadingInquiries(true);
     try {
       const headers = await buildAuthHeaders();
-      const resp = await fetchWithTimeout('/api/advisor/inquiries', { headers, timeoutMs: 6000 });
-      if (resp.ok) {
-        const data = await resp.json().catch(() => ({}));
-        if (Array.isArray(data.items)) {
-          setInquiries(data.items);
-          return;
-        }
+      const resp = await fetchWithTimeout(resolveApiUrl('/api/advisor/inquiries'), {
+        headers,
+        timeoutMs: 6000,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !Array.isArray(data.items)) {
+        throw new Error(data?.error || SERVER_API_REQUIRED_ERROR);
       }
-      const snap = await getDocs(collection(db, 'advisor_inquiries'));
-      const list = snap.docs.map((d) => ({
-        ...(d.data() as AdvisorInquiryLog),
-        id: d.id,
-      }));
+      const list = [...(data.items as AdvisorInquiryLog[])];
       list.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       setInquiries(list.slice(0, 150));
+    } catch (err: any) {
+      setKnowledgeError(err?.message || SERVER_API_REQUIRED_ERROR);
     } finally {
       setLoadingInquiries(false);
     }
@@ -349,29 +322,23 @@ export const AdvisorAdminManager: React.FC<AdvisorAdminManagerProps> = ({
       tags: Array.isArray(payload.tags) ? payload.tags.map(String).slice(0, 15) : [],
     };
 
-    // 1. Write directly to Firestore so client & server SDK immediately see it
-    try {
-      await setDoc(doc(db, 'advisor_knowledge', fullItem.id), fullItem, { merge: true });
-    } catch (fsErr) {
-      console.warn('Direct Firestore knowledge write notice:', fsErr);
+    const headers = await buildAuthHeaders();
+    const url = isEdit
+      ? resolveApiUrl(`/api/advisor/knowledge/${encodeURIComponent(fullItem.id)}`)
+      : resolveApiUrl('/api/advisor/knowledge');
+    const method = isEdit ? 'PATCH' : 'POST';
+    const resp = await fetchWithTimeout(url, {
+      method,
+      timeoutMs: 6000,
+      headers,
+      body: JSON.stringify(fullItem),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data?.error || SERVER_API_REQUIRED_ERROR);
     }
 
-    // 2. Also notify backend API so in-memory RAG cache updates immediately
-    try {
-      const headers = await buildAuthHeaders();
-      const url = isEdit ? `/api/advisor/knowledge/${fullItem.id}` : '/api/advisor/knowledge';
-      const method = isEdit ? 'PATCH' : 'POST';
-      await fetchWithTimeout(url, {
-        method,
-        timeoutMs: 6000,
-        headers,
-        body: JSON.stringify(fullItem),
-      });
-    } catch (apiErr) {
-      console.warn('API knowledge sync notice:', apiErr);
-    }
-
-    return fullItem;
+    return (data?.item as AdvisorKnowledgeItem) || fullItem;
   };
 
   const handleSaveKnowledgeItem = async (e: React.FormEvent) => {
@@ -430,17 +397,16 @@ export const AdvisorAdminManager: React.FC<AdvisorAdminManagerProps> = ({
   const handleDeleteKnowledgeItem = async (id: string, title?: string) => {
     setKnowledgeError(null);
     try {
-      try {
-        await deleteDoc(doc(db, 'advisor_knowledge', id));
-      } catch {
-        // ignore
-      }
       const headers = await buildAuthHeaders();
-      await fetchWithTimeout(`/api/advisor/knowledge/${id}`, {
+      const resp = await fetchWithTimeout(resolveApiUrl(`/api/advisor/knowledge/${encodeURIComponent(id)}`), {
         method: 'DELETE',
         timeoutMs: 6000,
         headers,
-      }).catch(() => {});
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data?.error || SERVER_API_REQUIRED_ERROR);
+      }
       setKnowledgeItems((prev) => prev.filter((item) => item.id !== id));
       showTempSuccess(`تم حذف «${title || 'البند'}» من بنك المعلومات.`);
     } catch (err: any) {

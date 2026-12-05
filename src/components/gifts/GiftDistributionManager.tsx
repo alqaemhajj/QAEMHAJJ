@@ -20,7 +20,13 @@ import {
   GiftOperationLog,
   Pilgrim,
 } from '../../types';
-import { subscribeToCollection, setDocument } from '../../lib/db';
+import {
+  createServerPollingSubscription,
+  fetchGiftCommunicationsApi,
+  fetchGiftDistributionsApi,
+  saveGiftDistributionApi,
+  saveGiftFollowUpApi,
+} from '../../lib/adminApiClient';
 import { GiftDashboardView } from './GiftDashboardView';
 import { GiftRegistryView } from './GiftRegistryView';
 import { GiftFollowUpView } from './GiftFollowUpView';
@@ -101,17 +107,28 @@ export const GiftDistributionManager: React.FC<GiftDistributionManagerProps> = (
     }
   }, [initialSubTab]);
 
-  // Real-time Firestore subscriptions for gift distributions and communications
+  // Authenticated server polling for gift distributions and communications
   useEffect(() => {
     setIsLoading(true);
-    const unsubGifts = subscribeToCollection<GiftDistribution>('gift_distributions', (data) => {
-      setGiftDistributions(data || []);
-      setIsLoading(false);
-    });
+    const unsubGifts = createServerPollingSubscription<GiftDistribution[]>(
+      () => fetchGiftDistributionsApi(),
+      (data) => {
+        setGiftDistributions(data || []);
+        setIsLoading(false);
+      },
+      {
+        intervalMs: 12000,
+        onError: () => setIsLoading(false),
+      }
+    );
 
-    const unsubComms = subscribeToCollection<GiftCommunication>('gift_communications', (data) => {
-      setCommunications(data || []);
-    });
+    const unsubComms = createServerPollingSubscription<GiftCommunication[]>(
+      () => fetchGiftCommunicationsApi(),
+      (data) => {
+        setCommunications(data || []);
+      },
+      { intervalMs: 15000 }
+    );
 
     return () => {
       unsubGifts();
@@ -119,7 +136,7 @@ export const GiftDistributionManager: React.FC<GiftDistributionManagerProps> = (
     };
   }, []);
 
-  // Delivery Save Handler
+  // Delivery Save Handler (Server RBAC-Enforced)
   const handleSaveDelivery = async (
     updatedGift: GiftDistribution,
     auditLog: GiftOperationLog
@@ -133,28 +150,26 @@ export const GiftDistributionManager: React.FC<GiftDistributionManagerProps> = (
       auditLogs: [auditLog, ...(updatedGift.auditLogs || [])],
     };
 
-    // Optimistic UI update
-    setGiftDistributions((prev) => {
-      const idx = prev.findIndex(
-        (g) => g.id === docId || g.nationalId === updatedGift.nationalId
-      );
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = finalGift;
-        return copy;
-      }
-      return [finalGift, ...prev];
-    });
-
     try {
-      await setDocument('gift_distributions', docId, finalGift);
+      const saved = await saveGiftDistributionApi(finalGift);
+      setGiftDistributions((prev) => {
+        const idx = prev.findIndex(
+          (g) => g.id === docId || g.nationalId === updatedGift.nationalId
+        );
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = saved || finalGift;
+          return copy;
+        }
+        return [saved || finalGift, ...prev];
+      });
+      setSelectedItemForDelivery(null);
     } catch (err) {
-      console.error('Failed to save gift distribution to Firestore:', err);
+      console.error('Failed to save gift distribution via server API:', err);
     }
-    setSelectedItemForDelivery(null);
   };
 
-  // Follow-Up Save Handler
+  // Follow-Up Save Handler (Server RBAC-Enforced)
   const handleSaveFollowUp = async (
     comm: GiftCommunication,
     updatedGift: GiftDistribution,
@@ -162,6 +177,7 @@ export const GiftDistributionManager: React.FC<GiftDistributionManagerProps> = (
   ) => {
     const commId = comm.id || `comm-${Date.now()}`;
     const docId = updatedGift.id || `gift-${updatedGift.nationalId}`;
+    const finalComm: GiftCommunication = { ...comm, id: commId };
     const finalGift: GiftDistribution = {
       ...updatedGift,
       id: docId,
@@ -170,27 +186,27 @@ export const GiftDistributionManager: React.FC<GiftDistributionManagerProps> = (
       auditLogs: [auditLog, ...(updatedGift.auditLogs || [])],
     };
 
-    // Optimistic UI updates
-    setCommunications((prev) => [comm, ...prev]);
-    setGiftDistributions((prev) => {
-      const idx = prev.findIndex(
-        (g) => g.id === docId || g.nationalId === updatedGift.nationalId
-      );
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = finalGift;
-        return copy;
-      }
-      return [finalGift, ...prev];
-    });
-
     try {
-      await setDocument('gift_communications', commId, comm);
-      await setDocument('gift_distributions', docId, finalGift);
+      const saved = await saveGiftFollowUpApi({
+        communication: finalComm,
+        distribution: finalGift,
+      });
+      setCommunications((prev) => [saved.communication || finalComm, ...prev]);
+      setGiftDistributions((prev) => {
+        const idx = prev.findIndex(
+          (g) => g.id === docId || g.nationalId === updatedGift.nationalId
+        );
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = saved.distribution || finalGift;
+          return copy;
+        }
+        return [saved.distribution || finalGift, ...prev];
+      });
+      setSelectedItemForFollowUp(null);
     } catch (err) {
-      console.error('Failed to save follow-up to Firestore:', err);
+      console.error('Failed to save gift follow-up via server API:', err);
     }
-    setSelectedItemForFollowUp(null);
   };
 
   // Open Print Preview Helper

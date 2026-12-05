@@ -1,0 +1,83 @@
+[
+  {
+    "campMina": "مخيم منى المطور",
+    "image": "https://images.unsplash.com/photo-1591604129939-f1efa4d9f7fa?auto=format&fit=crop&q=80&w=800",
+    "features": [
+      "إقامة فاخرة",
+      "إشراف ديني",
+      "وجبات بوفيه"
+    ],
+    "maxCapacity": 150,
+    "transport": "باصات VIP",
+    "forceCloseReason": "مغلق لانتهاء الموسم",
+    "title": "المدينة المنورة ومكة المكرمة",
+    "id": "pkg-1794281164630",
+    "seasonId": "season-1448",
+    "createdAt": "2026-11-17",
+    "updatedAtIso": "2026-11-17T19:19:33.649Z",
+    "type": "VIP باص",
+    "updatedAt": "2026-11-17T19:19:35.524Z",
+    "_version": 1,
+    "price": "لم تحدد",
+    "seasonYear": "1448",
+    "forceClose": false,
+    "accommodationMadinah": "فندق المدينة المنورة قريب من الحرم المدني",
+    "registrationDeadline": "2027-04-20T22:17",
+    "showOnHomepage": true,
+    "accommodationMakkah": "مخيم منى المتطورة"
+  },
+  {
+    "createdAt": "2026-11-17",
+    "price": "لم تحدد",
+    "updatedAtIso": "2026-11-17T08:51:18.887Z",
+    "forceClose": true,
+    "seasonYear": "1448",
+    "accommodationMakkah": "السكن في مخيمات منى المتطورة",
+    "accommodationMadinah": "فندق المدينة المنورة",
+    "_version": 4,
+    "forceCloseReason": "مغلق لانتهاء الموسم",
+    "showOnHomepage": true,
+    "transport": "طيران + باصات VIP",
+    "title": "الحج المحمدي الأصيل",
+    "type": "VIP الباص",
+    "image": "/uploads/media/e501aa40c6c9efa18669deb88b7521e4475e7a4d.webp",
+    "seasonId": "season-1448",
+    "updatedAt": "2026-11-17T08:51:21.069Z",
+    "mediaAssetId": "e501aa40c6c9efa18669deb88b7521e4475e7a4d",
+    "features": [
+      "إقامة فاخرة",
+      "إشراف ديني",
+      "وجبات بوفيه"
+    ],
+    "id": "pkg-1794896325227",
+    "campMina": "مخيم منى المطور"
+  },
+  {
+    "maxCapacity": 1,
+    "image": "/uploads/media/5621cda1d0e3b26da434b47960a8b2c833228bc5.webp",
+    "createdAt": "2026-11-17",
+    "_version": 1,
+    "title": "الباقة التجريبية",
+    "id": "pkg-1794901864657",
+    "showOnHomepage": true,
+    "forceCloseReason": "مغلق لانتهاء الموسم",
+    "transport": "طيران + باصات VIP",
+    "type": "VIP طيران",
+    "mediaAssetId": "5621cda1d0e3b26da434b47960a8b2c833228bc5",
+    "campMina": "مخيم منى المطور",
+    "features": [
+      "إقامة فاخرة",
+      "إشراف ديني",
+      "وجبات بوفيه"
+    ],
+    "price": "500 ريال",
+    "updatedAtIso": "2026-11-17T07:51:04.712Z",
+    "updatedAt": "2026-11-17T07:51:06.815Z",
+    "seasonId": "season-1448",
+    "accommodationMakkah": "فندق مكة المكرمة",
+    "seasonYear": "1448",
+    "forceClose": false,
+    "accommodationMadinah": "فندق المدينة المنورة",
+    "registrationDeadline": "2026-11-18T10:50"
+  }
+]

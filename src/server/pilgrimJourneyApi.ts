@@ -1,7 +1,6 @@
 import crypto from 'crypto';
 import type express from 'express';
-import { collection, doc, getDoc, getDocs, setDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { getServerStore, type ServerStoreAdapter } from './serverDb';
 import type { AdminUser, HajjPackage, Pilgrim } from '../types';
 import type {
   JourneyAdminNoteItem,
@@ -85,12 +84,11 @@ function isSafeUrl(raw: unknown): boolean {
   }
 }
 
-async function loadRequirementsConfigServer(): Promise<JourneyRequirementsConfig> {
+async function loadRequirementsConfigServer(store: ServerStoreAdapter): Promise<JourneyRequirementsConfig> {
   const defaults = createDefaultRequirementsConfig();
   try {
-    const snap = await getDoc(doc(db, 'settings', 'journey_requirements'));
-    if (snap.exists()) {
-      const data = snap.data() as Partial<JourneyRequirementsConfig>;
+    const data = await store.getDoc<Partial<JourneyRequirementsConfig>>('settings', 'journey_requirements');
+    if (data) {
       return {
         id: 'journey_requirements',
         updatedAt: data.updatedAt || defaults.updatedAt,
@@ -107,27 +105,31 @@ async function loadRequirementsConfigServer(): Promise<JourneyRequirementsConfig
   return defaults;
 }
 
-async function loadAllPackagesServer(): Promise<HajjPackage[]> {
+async function loadAllPackagesServer(store: ServerStoreAdapter): Promise<HajjPackage[]> {
   try {
-    const snap = await getDocs(collection(db, 'packages'));
-    return snap.docs.map((d) => ({ ...(d.data() as HajjPackage), id: d.id }));
+    return await store.listCollection<HajjPackage>('packages');
   } catch {
     return [];
   }
 }
 
-async function loadJourneyRecordServer(pilgrimId: string): Promise<PilgrimJourneyRecord | null> {
+async function loadJourneyRecordServer(
+  store: ServerStoreAdapter,
+  pilgrimId: string
+): Promise<PilgrimJourneyRecord | null> {
   try {
-    const snap = await getDoc(doc(db, 'pilgrim_journey_records', pilgrimId));
-    if (!snap.exists()) return null;
-    const data = snap.data() as PilgrimJourneyRecord;
-    return { ...data, id: snap.id, pilgrimId: data.pilgrimId || snap.id };
+    const data = await store.getDoc<PilgrimJourneyRecord>('pilgrim_journey_records', pilgrimId);
+    if (!data) return null;
+    return { ...data, id: data.id || pilgrimId, pilgrimId: data.pilgrimId || pilgrimId };
   } catch {
     return null;
   }
 }
 
-async function saveJourneyRecordServer(record: PilgrimJourneyRecord): Promise<void> {
+async function saveJourneyRecordServer(
+  store: ServerStoreAdapter,
+  record: PilgrimJourneyRecord
+): Promise<void> {
   const bounded: PilgrimJourneyRecord = {
     ...record,
     documents: (record.documents || []).slice(0, MAX_DOCS),
@@ -138,21 +140,24 @@ async function saveJourneyRecordServer(record: PilgrimJourneyRecord): Promise<vo
     timeline: (record.timeline || []).slice(0, MAX_TIMELINE_EVENTS),
     updatedAt: new Date().toISOString(),
   };
-  await setDoc(doc(db, 'pilgrim_journey_records', bounded.pilgrimId), stripUndefinedDeep(bounded), {
+  await store.setDoc('pilgrim_journey_records', bounded.pilgrimId, stripUndefinedDeep(bounded), {
     merge: true,
   });
 }
 
-async function recordActivityLogServer(params: {
-  admin: VerifiedAdminContext;
-  category: string;
-  action: string;
-  target: string;
-  details?: string;
-}) {
+async function recordActivityLogServer(
+  store: ServerStoreAdapter,
+  params: {
+    admin: VerifiedAdminContext;
+    category: string;
+    action: string;
+    target: string;
+    details?: string;
+  }
+) {
   try {
     const id = `log_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    await setDoc(doc(db, 'activityLogs', id), {
+    await store.setDoc('activityLogs', id, {
       id,
       timestamp: new Date().toISOString(),
       adminId: params.admin.uid,
@@ -270,7 +275,25 @@ function describeCoreDiff(prev: Pilgrim, patch: Record<string, any>): { title: s
   };
 }
 
-export function registerPilgrimJourneyRoutes(app: express.Express) {
+export interface RegisterPilgrimJourneyOptions {
+  store?: ServerStoreAdapter;
+  verifyAdmin?: (req: express.Request) => Promise<{
+    authorized: boolean;
+    status: number;
+    error?: string;
+    admin?: VerifiedAdminContext;
+  }>;
+}
+
+export function registerPilgrimJourneyRoutes(
+  app: express.Express,
+  options: RegisterPilgrimJourneyOptions = {}
+) {
+  const store = options.store || getServerStore();
+  const verifyAdmin =
+    options.verifyAdmin ||
+    ((req: express.Request) => verifyAdminRequest(req, { requireSignedToken: true }));
+
   // 0. Server-Verified Staff Session Token Issuer (HMAC-SHA256)
   app.post('/api/admin/session', async (req, res) => {
     try {
@@ -284,8 +307,7 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
 
       let adminsList: AdminUser[] = [];
       try {
-        const snap = await getDocs(collection(db, 'adminUsers'));
-        adminsList = snap.docs.map((d) => ({ ...(d.data() as AdminUser), id: d.id }));
+        adminsList = await store.listCollection<AdminUser>('adminUsers');
       } catch {
         // fallback if offline
       }
@@ -327,7 +349,7 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
 
   // 1. Role-Aware Search Across Pilgrim Journey Files
   app.get('/api/journey/search', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
+    const authCheck = await verifyAdmin(req);
     if (!authCheck.authorized || !authCheck.admin) {
       res.status(authCheck.status).json({ error: authCheck.error || 'غير مصرح.' });
       return;
@@ -358,22 +380,23 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
         return;
       }
 
-      const [pilgrimsSnap, recordsSnap, packages, reqConfig] = await Promise.all([
-        getDocs(collection(db, 'pilgrims')),
-        getDocs(collection(db, 'pilgrim_journey_records')),
-        loadAllPackagesServer(),
-        loadRequirementsConfigServer(),
+      const [pilgrimsList, recordsList, packages, reqConfig] = await Promise.all([
+        store.listCollection<Pilgrim>('pilgrims'),
+        store.listCollection<PilgrimJourneyRecord>('pilgrim_journey_records'),
+        loadAllPackagesServer(store),
+        loadRequirementsConfigServer(store),
       ]);
 
       const recordMap = new Map<string, PilgrimJourneyRecord>();
-      recordsSnap.docs.forEach((d) => {
-        const rec = d.data() as PilgrimJourneyRecord;
-        recordMap.set(d.id, { ...rec, id: d.id, pilgrimId: rec.pilgrimId || d.id });
+      recordsList.forEach((rec) => {
+        const rid = rec.id || rec.pilgrimId;
+        if (rid) {
+          recordMap.set(rid, { ...rec, id: rid, pilgrimId: rec.pilgrimId || rid });
+        }
       });
 
       const items: JourneySearchResultItem[] = [];
-      for (const d of pilgrimsSnap.docs) {
-        const p = { ...(d.data() as Pilgrim), id: d.id };
+      for (const p of pilgrimsList) {
         if (p.isDeleted || p.status === 'محذوف') continue;
 
         const seasonYear = resolvePilgrimSeasonYear(p);
@@ -443,7 +466,7 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
 
   // 2. Get Unified Server-Filtered Pilgrim Journey File
   app.get('/api/journey/file/:pilgrimId', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
+    const authCheck = await verifyAdmin(req);
     if (!authCheck.authorized || !authCheck.admin) {
       res.status(authCheck.status).json({ error: authCheck.error || 'غير مصرح.' });
       return;
@@ -460,20 +483,20 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
       const { resolveJourneyAccessPolicy } = await import('../utils/pilgrimJourneyEngine');
       const policy = resolveJourneyAccessPolicy(adminUser);
 
-      const pilgrimSnap = await getDoc(doc(db, 'pilgrims', pilgrimId));
-      if (!pilgrimSnap.exists()) {
+      const pilgrim = await store.getDoc<Pilgrim>('pilgrims', pilgrimId);
+      if (!pilgrim) {
         res.status(404).json({ error: 'ملف الحاج غير موجود في قاعدة البيانات.' });
         return;
       }
-      const pilgrim = { ...(pilgrimSnap.data() as Pilgrim), id: pilgrimSnap.id };
+      if (!pilgrim.id) pilgrim.id = pilgrimId;
 
-      const [existingRecord, packages, reqConfig, guidesSnap, adminsSnap, logsSnap] = await Promise.all([
-        loadJourneyRecordServer(pilgrimId),
-        loadAllPackagesServer(),
-        loadRequirementsConfigServer(),
-        getDocs(collection(db, 'religious_guides')).catch(() => null),
-        getDocs(collection(db, 'adminUsers')).catch(() => null),
-        getDocs(collection(db, 'activityLogs')).catch(() => null),
+      const [existingRecord, packages, reqConfig, guidesList, adminsList, logsList] = await Promise.all([
+        loadJourneyRecordServer(store, pilgrimId),
+        loadAllPackagesServer(store),
+        loadRequirementsConfigServer(store),
+        store.listCollection<any>('religious_guides').catch(() => [] as any[]),
+        store.listCollection<any>('adminUsers').catch(() => [] as any[]),
+        store.listCollection<any>('activityLogs').catch(() => [] as any[]),
       ]);
 
       const matchedPkg = matchPackageForPilgrim(pilgrim, packages);
@@ -484,9 +507,8 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
 
       // Find assigned religious guide if any (from religious_guides collection)
       let religiousGuide: PilgrimJourneyViewPayload['religiousGuide'] = null;
-      if (guidesSnap) {
-        for (const gDoc of guidesSnap.docs) {
-          const g = gDoc.data() as any;
+      if (guidesList.length > 0) {
+        for (const g of guidesList) {
           const assignedIds: string[] = Array.isArray(g.assignedPilgrimIds) ? g.assignedPilgrimIds : [];
           const assignedGroups: string[] = Array.isArray(g.assignedGroups) ? g.assignedGroups : [];
           const matchesPilgrim =
@@ -496,7 +518,7 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
             (pilgrim.busNumber && assignedGroups.includes(pilgrim.busNumber));
           if (matchesPilgrim) {
             religiousGuide = {
-              id: gDoc.id,
+              id: g.id,
               fullName: String(g.fullName || g.name || ''),
               phone: policy.canViewMobile ? String(g.phone || g.mobile || '') : undefined,
               specialization: String(g.specialization || g.role || ''),
@@ -509,12 +531,11 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
 
       // Safe list of supervisors (names & roles ONLY — never pins/secrets!)
       const availableSupervisors: Array<{ id: string; fullName: string; role: string }> = [];
-      if (adminsSnap) {
-        adminsSnap.docs.forEach((aDoc) => {
-          const a = aDoc.data() as any;
+      if (adminsList.length > 0) {
+        adminsList.forEach((a) => {
           if (a.status === 'suspended') return;
           availableSupervisors.push({
-            id: aDoc.id,
+            id: a.id,
             fullName: String(a.fullName || a.username || ''),
             role: String(a.role || ''),
           });
@@ -524,12 +545,12 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
       // Merge activityLogs related to this pilgrim with journey timeline (only if allowed to view auditLog)
       const sanitizedRecord = sanitizeJourneyRecordForPolicy(hydratedRecord, policy);
       const mergedTimeline: JourneyTimelineEvent[] = [...sanitizedRecord.timeline];
-      if (policy.sections.auditLog.view && logsSnap) {
+      if (policy.sections.auditLog.view && logsList.length > 0) {
         const nid = String(pilgrim.nationalId || '').trim();
         const ref = String(pilgrim.registrationReference || '').trim();
         const fullName = resolvePilgrimFullName(pilgrim);
-        logsSnap.docs.forEach((lDoc) => {
-          const log = lDoc.data() as any;
+        logsList.forEach((log, idx) => {
+          const logId = String(log.id || idx);
           const targetStr = String(log.target || '');
           const detailsStr = String(log.details || '');
           const isRelated =
@@ -554,7 +575,7 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
           if (mappedCategory === 'finance' && !policy.canViewFinancialDetails) return;
 
           mergedTimeline.push({
-            id: `act_${lDoc.id}`,
+            id: `act_${logId}`,
             timestamp: String(log.timestamp || ''),
             category: mappedCategory,
             title: String(log.action || 'تحديث على السجل'),
@@ -613,7 +634,7 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
 
   // 3. Server-Enforced Core Pilgrim Update (Single Source of Truth -> Reflects Across All Modules!)
   app.patch('/api/journey/file/:pilgrimId/core', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
+    const authCheck = await verifyAdmin(req);
     if (!authCheck.authorized || !authCheck.admin) {
       res.status(authCheck.status).json({ error: authCheck.error || 'غير مصرح.' });
       return;
@@ -650,25 +671,24 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
         return;
       }
 
-      const pilgrimRef = doc(db, 'pilgrims', pilgrimId);
-      const snap = await getDoc(pilgrimRef);
-      if (!snap.exists()) {
+      const prevPilgrim = await store.getDoc<Pilgrim>('pilgrims', pilgrimId);
+      if (!prevPilgrim) {
         res.status(404).json({ error: 'سجل الحاج غير موجود.' });
         return;
       }
-      const prevPilgrim = { ...(snap.data() as Pilgrim), id: snap.id };
+      if (!prevPilgrim.id) prevPilgrim.id = pilgrimId;
       const updatedPilgrim: Pilgrim = {
         ...prevPilgrim,
         ...validation.sanitizedPatch,
       };
 
-      await setDoc(pilgrimRef, stripUndefinedDeep(updatedPilgrim), { merge: true });
+      await store.setDoc('pilgrims', pilgrimId, stripUndefinedDeep(updatedPilgrim), { merge: true });
 
       // Append timeline event to pilgrim_journey_records
       const [existingRecord, packages, reqConfig] = await Promise.all([
-        loadJourneyRecordServer(pilgrimId),
-        loadAllPackagesServer(),
-        loadRequirementsConfigServer(),
+        loadJourneyRecordServer(store, pilgrimId),
+        loadAllPackagesServer(store),
+        loadRequirementsConfigServer(store),
       ]);
       const matchedPkg = matchPackageForPilgrim(updatedPilgrim, packages);
       const profile = resolvePackageRequirementsProfile(updatedPilgrim, matchedPkg, reqConfig);
@@ -686,9 +706,9 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
         source: 'journey',
       };
       hydrated.timeline = [newEvent, ...(hydrated.timeline || [])].slice(0, MAX_TIMELINE_EVENTS);
-      await saveJourneyRecordServer(hydrated);
+      await saveJourneyRecordServer(store, hydrated);
 
-      await recordActivityLogServer({
+      await recordActivityLogServer(store, {
         admin: authCheck.admin,
         category: diff.category === 'finance' ? 'المالية والإيصالات' : 'ملف رحلة الحاج',
         action: diff.title,
@@ -714,7 +734,7 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
 
   // 4. Server-Enforced Operational Actions (Documents, Requirements, Tasks, Service Requests, Notes)
   app.post('/api/journey/file/:pilgrimId/action', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
+    const authCheck = await verifyAdmin(req);
     if (!authCheck.authorized || !authCheck.admin) {
       res.status(authCheck.status).json({ error: authCheck.error || 'غير مصرح.' });
       return;
@@ -732,17 +752,17 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
       const policy = resolveJourneyAccessPolicy(adminUser);
 
       const { actionType, payload } = req.body || {};
-      const pilgrimSnap = await getDoc(doc(db, 'pilgrims', pilgrimId));
-      if (!pilgrimSnap.exists()) {
+      const pilgrim = await store.getDoc<Pilgrim>('pilgrims', pilgrimId);
+      if (!pilgrim) {
         res.status(404).json({ error: 'سجل الحاج غير موجود.' });
         return;
       }
-      const pilgrim = { ...(pilgrimSnap.data() as Pilgrim), id: pilgrimSnap.id };
+      if (!pilgrim.id) pilgrim.id = pilgrimId;
 
       const [existingRecord, packages, reqConfig] = await Promise.all([
-        loadJourneyRecordServer(pilgrimId),
-        loadAllPackagesServer(),
-        loadRequirementsConfigServer(),
+        loadJourneyRecordServer(store, pilgrimId),
+        loadAllPackagesServer(store),
+        loadRequirementsConfigServer(store),
       ]);
       const matchedPkg = matchPackageForPilgrim(pilgrim, packages);
       const profile = resolvePackageRequirementsProfile(pilgrim, matchedPkg, reqConfig);
@@ -993,10 +1013,10 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
       if (timelineEvent) {
         record.timeline = [timelineEvent, ...(record.timeline || [])].slice(0, MAX_TIMELINE_EVENTS);
       }
-      await saveJourneyRecordServer(record);
+      await saveJourneyRecordServer(store, record);
 
       if (timelineEvent) {
-        await recordActivityLogServer({
+        await recordActivityLogServer(store, {
           admin: authCheck.admin,
           category: 'ملف رحلة الحاج',
           action: timelineEvent.title,
@@ -1023,17 +1043,17 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
 
   // 5. Customizable Per-Package Mandatory Requirements Configuration
   app.get('/api/journey/requirements-config', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
+    const authCheck = await verifyAdmin(req);
     if (!authCheck.authorized || !authCheck.admin) {
       res.status(authCheck.status).json({ error: authCheck.error || 'غير مصرح.' });
       return;
     }
-    const config = await loadRequirementsConfigServer();
+    const config = await loadRequirementsConfigServer(store);
     res.json({ config });
   });
 
   app.put('/api/journey/requirements-config', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
+    const authCheck = await verifyAdmin(req);
     if (!authCheck.authorized || !authCheck.admin) {
       res.status(authCheck.status).json({ error: authCheck.error || 'غير مصرح.' });
       return;
@@ -1055,7 +1075,7 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
     }
 
     try {
-      const current = await loadRequirementsConfigServer();
+      const current = await loadRequirementsConfigServer(store);
       const cleanKey = profile.profileKey.trim().slice(0, 120);
       const now = new Date().toISOString();
       const updatedProfile: PackageRequirementsProfile = {
@@ -1099,11 +1119,11 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
         updatedBy: authCheck.admin.adminName,
       };
 
-      await setDoc(doc(db, 'settings', 'journey_requirements'), stripUndefinedDeep(nextConfig), {
+      await store.setDoc('settings', 'journey_requirements', stripUndefinedDeep(nextConfig), {
         merge: true,
       });
 
-      await recordActivityLogServer({
+      await recordActivityLogServer(store, {
         admin: authCheck.admin,
         category: 'إعدادات المتطلبات والباقات',
         action: `تحديث المتطلبات الإلزامية لملف الرحلة (${updatedProfile.label})`,
@@ -1114,6 +1134,138 @@ export function registerPilgrimJourneyRoutes(app: express.Express) {
     } catch (err: any) {
       console.error('Error in PUT /api/journey/requirements-config:', err);
       res.status(500).json({ error: 'تعذر حفظ تخصيص المتطلبات الإلزامية للباقة.' });
+    }
+  });
+
+  // 6. Role-Filtered Journey Records List (for Command Center & Reports Library)
+  app.get('/api/journey/records', async (req, res) => {
+    const authCheck = await verifyAdmin(req);
+    if (!authCheck.authorized || !authCheck.admin) {
+      res.status(authCheck.status).json({ error: authCheck.error || 'غير مصرح.' });
+      return;
+    }
+
+    try {
+      const adminUser = resolveAdminUserFromVerified(authCheck.admin);
+      const { resolveJourneyAccessPolicy } = await import('../utils/pilgrimJourneyEngine');
+      const policy = resolveJourneyAccessPolicy(adminUser);
+
+      const list = await store.listCollection<PilgrimJourneyRecord>('pilgrim_journey_records');
+      const records: PilgrimJourneyRecord[] = list.map((d) => {
+        const raw = { ...d, pilgrimId: d.pilgrimId || d.id };
+        return sanitizeJourneyRecordForPolicy(raw, policy);
+      });
+      res.json({ ok: true, records });
+    } catch (err: any) {
+      console.error('Error in GET /api/journey/records:', err);
+      res.status(500).json({ error: 'تعذر تحميل سجلات رحلة الحجاج.' });
+    }
+  });
+
+  // 7. Server-Authenticated & Role-Enforced Cross-Department Timeline Event Append
+  app.post('/api/journey/file/:pilgrimId/timeline-event', async (req, res) => {
+    const authCheck = await verifyAdmin(req);
+    if (!authCheck.authorized || !authCheck.admin) {
+      res.status(authCheck.status).json({ error: authCheck.error || 'غير مصرح.' });
+      return;
+    }
+
+    const pilgrimId = sanitizeDocId(req.params.pilgrimId);
+    if (!pilgrimId) {
+      res.status(400).json({ error: 'معرّف الحاج غير صالح.' });
+      return;
+    }
+
+    try {
+      const body = (req.body || {}) as {
+        category?: JourneyTimelineCategory;
+        title?: string;
+        details?: string;
+      };
+      const title = safeString(body.title, 260);
+      if (!title) {
+        res.status(400).json({ error: 'عنوان الحدث مطلوب.' });
+        return;
+      }
+
+      const validCategories = new Set<JourneyTimelineCategory>([
+        'booking',
+        'documents',
+        'requirements',
+        'finance',
+        'transport',
+        'housing',
+        'group_supervisor',
+        'tasks',
+        'service_request',
+        'notes',
+        'system',
+      ]);
+      const category: JourneyTimelineCategory = validCategories.has(body.category as JourneyTimelineCategory)
+        ? (body.category as JourneyTimelineCategory)
+        : 'system';
+
+      const adminUser = resolveAdminUserFromVerified(authCheck.admin);
+      const { resolveJourneyAccessPolicy } = await import('../utils/pilgrimJourneyEngine');
+      const policy = resolveJourneyAccessPolicy(adminUser);
+
+      const isAuthorizedCategory = (() => {
+        if (policy.isSuperAdmin) return true;
+        if (category === 'finance') return Boolean(policy.sections.finance.edit);
+        if (category === 'transport') return Boolean(policy.sections.transport.edit);
+        if (category === 'housing') return Boolean(policy.sections.housing.edit);
+        if (category === 'documents') return Boolean(policy.sections.documents.edit);
+        if (category === 'booking' || category === 'requirements') {
+          return Boolean(policy.sections.booking.edit || policy.sections.adminRequirements.edit);
+        }
+        if (category === 'group_supervisor') {
+          return Boolean(policy.sections.group.edit || policy.sections.supervisor.edit);
+        }
+        if (category === 'tasks') return Boolean(policy.sections.tasks.edit);
+        if (category === 'service_request') return Boolean(policy.sections.serviceRequests.edit);
+        if (category === 'notes') return Boolean(policy.sections.adminNotes.edit);
+        return policy.role === 'الإشراف المكتبي';
+      })();
+
+      if (!isAuthorizedCategory) {
+        res.status(403).json({
+          error: `مرفوض أمنياً: دورك الوظيفي (${policy.role}) لا يملك صلاحية تسجيل أحداث زمنية ضمن تصنيف «${category}».`,
+        });
+        return;
+      }
+
+      const [pilgrimDoc, existingRecord, packages, reqConfig] = await Promise.all([
+        store.getDoc<Pilgrim>('pilgrims', pilgrimId),
+        loadJourneyRecordServer(store, pilgrimId),
+        loadAllPackagesServer(store),
+        loadRequirementsConfigServer(store),
+      ]);
+
+      const pilgrim = pilgrimDoc
+        ? ({ ...pilgrimDoc, id: pilgrimDoc.id || pilgrimId } as Pilgrim)
+        : ({ id: pilgrimId } as Pilgrim);
+      const matchedPkg = matchPackageForPilgrim(pilgrim, packages);
+      const profile = resolvePackageRequirementsProfile(pilgrim, matchedPkg, reqConfig);
+      const hydrated = hydrateJourneyRecordWithLivePilgrim(pilgrim, existingRecord, profile);
+
+      const evt: JourneyTimelineEvent = {
+        id: `evt_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        timestamp: new Date().toISOString(),
+        category,
+        title,
+        details: body.details ? safeString(body.details, 600) : undefined,
+        actorName: authCheck.admin.adminName || 'النظام',
+        actorRole: authCheck.admin.adminRole || '',
+        source: 'journey',
+      };
+
+      hydrated.timeline = [evt, ...(hydrated.timeline || [])].slice(0, MAX_TIMELINE_EVENTS);
+      await saveJourneyRecordServer(store, hydrated);
+
+      res.json({ ok: true, timelineEvent: evt });
+    } catch (err: any) {
+      console.error('Error in POST /api/journey/file/:pilgrimId/timeline-event:', err);
+      res.status(500).json({ error: 'تعذر تسجيل الحدث الزمني.' });
     }
   });
 }

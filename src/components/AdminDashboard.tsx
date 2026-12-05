@@ -1,43 +1,26 @@
-import React, { useState, useEffect } from 'react';
+import React, { Suspense, lazy, memo, useState, useEffect } from 'react';
 import { Pilgrim, HajjPackage, Announcement, AdminUser, CampaignSettings, ActivityLog, PilgrimFeedback, NotificationItem, HajjSeason } from '../types';
 import { defaultCampaignSettings } from '../data/initialData';
 import { Shield, Lock, Search, Download, Trash2, Edit3, CheckCircle2, UserPlus, Users, Bus, Plane, Hotel, Building2, FileSpreadsheet, LogOut, Plus, BookOpen, Package, UserCheck, Key, Settings, Phone, BarChart3, ShieldCheck, Eye, EyeOff, Star, Receipt, UploadCloud, FileCheck, Sparkles, Loader2, AlertCircle, RotateCw, Clock, CreditCard, FileText, CheckCircle, XCircle, Image as ImageIcon, Video, Type, Bold, AlignRight, AlignCenter, Share2, HeartPulse, ChevronDown, Megaphone, Compass, CornerDownLeft, Bell, Gift, FolderArchive, FolderOpen, Calendar, Printer, Sliders, Link2, Fingerprint, Headphones } from 'lucide-react';
 import { DynamicFormTemplate } from '../types/dynamicForms';
-import { DynamicFormBuilderAdmin } from './forms/DynamicFormBuilderAdmin';
 import { extractDynamicReportColumns, getPilgrimCustomFieldEntries } from '../lib/dynamicFormsDb';
 import { FONT_SIZE_OPTIONS, getAnnouncementTypographyClasses, getEmbeddedVideoInfo, compressAnnouncementImage, uploadMediaAsReference, extractMediaId } from '../utils/announcementMedia';
 import { AnnouncementImageView, AnnouncementVideoView } from './AnnouncementMediaView';
 import { shareAnnouncementItem, sharePackageItem } from '../utils/shareItem';
 import { ConfirmModal } from './ConfirmModal';
-import { AdminAnalyticsDashboard } from './AdminAnalyticsDashboard';
-import { PaymentReceiptModal } from './PaymentReceiptModal';
 import {
   getPilgrimPaymentDeclaration,
   getPilgrimVaccinationDeclaration,
 } from '../utils/pilgrimDeclarations';
 import { YouTubeAdminControl } from './YouTubeAdminControl';
 import { AdminNotificationCenter } from './AdminNotificationCenter';
-import { GiftDistributionManager } from './gifts/GiftDistributionManager';
 import { ReligiousGuidanceManager, RELIGIOUS_11_UNITS } from './religious/ReligiousGuidanceManager';
 import { ReligiousUnitKey } from '../types/religiousGuidance';
 import { RoleDashboardWorkspace } from './RoleDashboardWorkspace';
-import { StaffManagementView } from './StaffManagementView';
-import { ExcelReportCustomizerModal } from './ExcelReportCustomizerModal';
 import { OfficialReportPrintModal, PilgrimExportButtons } from './common/OfficialReportPrintModal';
 import { useMutawwifAndGuideLookup } from './common/DynamicColumnSelector';
 import { DynamicPilgrimRosterSection, InlineQuickTextCell } from './common/DynamicPilgrimRosterTable';
-import { SeasonsManagerPanel } from './SeasonsManagerPanel';
-import { AdvisorAdminManager } from './AdvisorAdminManager';
-import { ManasikGuideAdmin } from './religious/ManasikGuideAdmin';
-import { GroupLocationsManager } from './maps/GroupLocationsManager';
-import { CompanionsMahramRosterPanel } from './pilgrims/CompanionsMahramRosterPanel';
-import { PilgrimJourneyFileView, type JourneyDirectoryFilterMode } from './pilgrims/PilgrimJourneyFileView';
-import { CommandCenterDashboard } from './CommandCenterDashboard';
-import { PilgrimServiceCenterView } from './crm/PilgrimServiceCenterView';
-import { OperationsWorkspace } from './operations/OperationsWorkspace';
-import { PilgrimPortalContentManager } from './admin/PilgrimPortalContentManager';
-import { ReportsLibraryWorkspace } from './admin/ReportsLibraryWorkspace';
-import { GovernanceAndBackupWorkspace } from './admin/GovernanceAndBackupWorkspace';
+import type { JourneyDirectoryFilterMode } from './pilgrims/PilgrimJourneyFileView';
 import type { CommandCenterDrillDownTarget } from '../utils/commandCenterEngine';
 import { MediaDuplicateDecisionModal, SeasonMediaArchiveModal, DuplicateDecisionChoice } from './MediaDuplicateAndArchiveModal';
 import {
@@ -55,10 +38,73 @@ import {
 } from '../utils/rbac';
 import { DualCalendarDatePicker } from './common/DualCalendarDatePicker';
 import { formatDualDateSummary } from '../utils/dualCalendar';
-import { ActivityLogPanel } from './ActivityLogPanel';
 import { AdminAuthGate, AdminAuthMethod } from './AdminAuthGate';
+import { resolveApiUrl } from '../lib/apiClient';
+
+const DynamicFormBuilderAdmin = lazy(() =>
+  import('./forms/DynamicFormBuilderAdmin').then((m) => ({ default: m.DynamicFormBuilderAdmin }))
+);
+const AdminAnalyticsDashboard = lazy(() =>
+  import('./AdminAnalyticsDashboard').then((m) => ({ default: m.AdminAnalyticsDashboard }))
+);
+const PaymentReceiptModal = lazy(() =>
+  import('./PaymentReceiptModal').then((m) => ({ default: m.PaymentReceiptModal }))
+);
+const GiftDistributionManager = lazy(() =>
+  import('./gifts/GiftDistributionManager').then((m) => ({ default: m.GiftDistributionManager }))
+);
+const StaffManagementView = lazy(() =>
+  import('./StaffManagementView').then((m) => ({ default: m.StaffManagementView }))
+);
+const ExcelReportCustomizerModal = lazy(() =>
+  import('./ExcelReportCustomizerModal').then((m) => ({ default: m.ExcelReportCustomizerModal }))
+);
+const SeasonsManagerPanel = lazy(() =>
+  import('./SeasonsManagerPanel').then((m) => ({ default: m.SeasonsManagerPanel }))
+);
+const AdvisorAdminManager = lazy(() =>
+  import('./AdvisorAdminManager').then((m) => ({ default: m.AdvisorAdminManager }))
+);
+const ManasikGuideAdmin = lazy(() =>
+  import('./religious/ManasikGuideAdmin').then((m) => ({ default: m.ManasikGuideAdmin }))
+);
+const GroupLocationsManager = lazy(() =>
+  import('./maps/GroupLocationsManager').then((m) => ({ default: m.GroupLocationsManager }))
+);
+const CompanionsMahramRosterPanel = lazy(() =>
+  import('./pilgrims/CompanionsMahramRosterPanel').then((m) => ({ default: m.CompanionsMahramRosterPanel }))
+);
+const PilgrimJourneyFileView = lazy(() =>
+  import('./pilgrims/PilgrimJourneyFileView').then((m) => ({ default: m.PilgrimJourneyFileView }))
+);
+const CommandCenterDashboard = lazy(() =>
+  import('./CommandCenterDashboard').then((m) => ({ default: m.CommandCenterDashboard }))
+);
+const PilgrimServiceCenterView = lazy(() =>
+  import('./crm/PilgrimServiceCenterView').then((m) => ({ default: m.PilgrimServiceCenterView }))
+);
+const OperationsWorkspace = lazy(() =>
+  import('./operations/OperationsWorkspace').then((m) => ({ default: m.OperationsWorkspace }))
+);
+const PilgrimPortalContentManager = lazy(() =>
+  import('./admin/PilgrimPortalContentManager').then((m) => ({ default: m.PilgrimPortalContentManager }))
+);
+const ReportsLibraryWorkspace = lazy(() =>
+  import('./admin/ReportsLibraryWorkspace').then((m) => ({ default: m.ReportsLibraryWorkspace }))
+);
+const GovernanceAndBackupWorkspace = lazy(() =>
+  import('./admin/GovernanceAndBackupWorkspace').then((m) => ({ default: m.GovernanceAndBackupWorkspace }))
+);
+const ActivityLogPanel = lazy(() =>
+  import('./ActivityLogPanel').then((m) => ({ default: m.ActivityLogPanel }))
+);
 import { UserSecuritySettingsModal } from './UserSecuritySettingsModal';
-import { subscribeToCollection, recordActivityLog, getActivityLogsDayCount, getLocalDateString, getDocuments, getSeasonPilgrims, downloadSystemBackupJson } from '../lib/db';
+import { getLocalDateString } from '../utils/dateUtils';
+import {
+  recordAuditEvent as recordActivityLog,
+  fetchTodayAuditLogsCount as getActivityLogsDayCount,
+  downloadServerSystemBackupSnapshot,
+} from '../lib/governanceDb';
 import { resetVisitorStats } from '../utils/presence';
 import { uploadOptimizedMedia, runMediaStorageAuditAndCleanup, inspectMediaFileBeforeUpload, reuseExistingMediaAsset, MediaAssetMetadata } from '../lib/mediaManager';
 import { normalizeSeasonId, extractHijriYear } from '../lib/seasons';
@@ -144,7 +190,7 @@ interface HousingTableRowProps {
   onUpdate: (updated: Pilgrim) => void;
 }
 
-const HousingTableRow: React.FC<HousingTableRowProps> = ({
+const HousingTableRow: React.FC<HousingTableRowProps> = memo(({
   pilgrim,
   index,
   onUpdate,
@@ -321,7 +367,8 @@ const HousingTableRow: React.FC<HousingTableRowProps> = ({
       </td>
     </tr>
   );
-};
+});
+HousingTableRow.displayName = 'HousingTableRow';
 
 interface FlightTableRowProps {
   pilgrim: Pilgrim;
@@ -1738,6 +1785,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         action: 'تسجيل خروج من لوحة التحكم',
         target: `المستخدم: ${currentAdminUser.fullName} (${currentAdminUser.username})`,
       });
+    }
+    const storedToken = (safeStorage.getItem('qaem_admin_session_token') || '').trim();
+    if (storedToken) {
+      await fetch(resolveApiUrl('/api/auth/staff/logout'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${storedToken}` },
+      }).catch(() => {});
     }
     const { auth } = await import('../lib/firebase');
     await auth.signOut();
@@ -4650,6 +4704,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         );
       })()}
 
+      <Suspense
+        fallback={
+          <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-500 dark:text-slate-400">
+            <Loader2 className="w-8 h-8 animate-spin text-amber-500" />
+            <span className="text-xs font-bold">جاري تحميل القسم الإداري...</span>
+          </div>
+        }
+      >
       {/* TAB 0: EXECUTIVE COMMAND & CONTROL CENTER + ROLE WORKSPACE */}
       {activeTab === 'dashboard' && (
         <div className="space-y-6">
@@ -9197,7 +9259,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     setIsExportingBackup(true);
                     setBackupExportResult(null);
                     try {
-                      const summary = await downloadSystemBackupJson();
+                      const summary = await downloadServerSystemBackupSnapshot(
+                        currentAdminUser,
+                        getActiveSeasonYear(campaignSettings)
+                      );
                       setBackupExportResult(summary);
                     } finally {
                       setIsExportingBackup(false);
@@ -9906,9 +9971,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   type="button"
                   onClick={async () => {
                     if (window.confirm('هل أنت متأكد من رغبتك في تصفير عداد إجمالي الزوار إلى الصفر (0)؟')) {
-                      await resetVisitorStats();
-                      alert('تم تصفير عداد الزوار بنجاح إلى الصفر!');
-                      if (onRefreshData) await onRefreshData();
+                      try {
+                        await resetVisitorStats();
+                        alert('تم تصفير عداد الزوار بنجاح إلى الصفر!');
+                        if (onRefreshData) await onRefreshData();
+                      } catch (err: any) {
+                        setSettingsSaveError(err?.message || 'غير مصرح أو تعذر تصفير عداد الزوار عبر الخادم.');
+                      }
                     }
                   }}
                   className="px-4 py-2.5 bg-red-500/15 hover:bg-red-500/25 text-red-600 dark:text-red-400 border border-red-500/30 rounded-xl text-xs font-black flex items-center gap-1.5 transition cursor-pointer"
@@ -13121,6 +13190,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }}
         onClose={() => setArchivePickerTarget(null)}
       />
+      </Suspense>
     </div>
   );
 };

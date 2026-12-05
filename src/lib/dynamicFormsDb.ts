@@ -8,11 +8,13 @@ import {
 } from '../types/dynamicForms';
 import { Pilgrim } from '../types';
 import {
-  subscribeToCollection,
-  getDocuments,
-  setDocument,
-  removeDocument,
-} from './db';
+  ApiClientError,
+  createServerPollingSubscription,
+  SECONDARY_CATALOG_POLL_MS,
+} from './adminApiClient';
+import { resolveApiUrl } from './apiClient';
+import { buildVerifiedAdminHeaders } from './governanceDb';
+import { fetchWithTimeout } from '../utils/safeFetch';
 
 export const DYNAMIC_FORMS_COLLECTION = 'registration_forms';
 
@@ -634,23 +636,30 @@ export function buildDefault1448MirrorTemplate(createdBy = 'الإدارة ال�
 export function subscribeToDynamicForms(
   onUpdate: (forms: DynamicFormTemplate[]) => void
 ): () => void {
-  return subscribeToCollection<DynamicFormTemplate>(DYNAMIC_FORMS_COLLECTION, (docs) => {
-    const sorted = [...(docs || [])].sort((a, b) => {
+  return createServerPollingSubscription(
+    () => getDynamicForms(),
+    onUpdate,
+    { intervalMs: SECONDARY_CATALOG_POLL_MS }
+  );
+}
+
+export async function getDynamicForms(): Promise<DynamicFormTemplate[]> {
+  try {
+    const resp = await fetchWithTimeout(resolveApiUrl('/api/content/dynamic-forms'), {
+      method: 'GET',
+      timeoutMs: 8000,
+    });
+    if (!resp.ok) return [];
+    const json = await resp.json().catch(() => ({}));
+    const docs = Array.isArray(json?.forms) ? (json.forms as DynamicFormTemplate[]) : [];
+    return [...docs].sort((a, b) => {
       const timeA = new Date(a.updatedAt || a.createdAt || 0).getTime();
       const timeB = new Date(b.updatedAt || b.createdAt || 0).getTime();
       return timeB - timeA;
     });
-    onUpdate(sorted);
-  });
-}
-
-export async function getDynamicForms(): Promise<DynamicFormTemplate[]> {
-  const docs = await getDocuments<DynamicFormTemplate>(DYNAMIC_FORMS_COLLECTION);
-  return [...(docs || [])].sort((a, b) => {
-    const timeA = new Date(a.updatedAt || a.createdAt || 0).getTime();
-    const timeB = new Date(b.updatedAt || b.createdAt || 0).getTime();
-    return timeB - timeA;
-  });
+  } catch {
+    return [];
+  }
 }
 
 export async function saveDynamicFormTemplate(
@@ -679,19 +688,65 @@ export async function saveDynamicFormTemplate(
     createdAt: template.createdAt || now,
   };
 
-  const res = await setDocument(DYNAMIC_FORMS_COLLECTION, savedTemplate.id, savedTemplate, {
-    forceWrite: true,
-  });
-  return {
-    ok: Boolean(res?.confirmed),
-    savedTemplate,
-    error: res?.confirmed ? undefined : 'تعذر حفظ الاستمارة في قاعدة البيانات، يرجى المحاولة مرة أخرى.',
-  };
+  try {
+    const headers = await buildVerifiedAdminHeaders();
+    if (!headers.Authorization) {
+      return {
+        ok: false,
+        savedTemplate,
+        error: 'يلزم تسجيل الدخول بحساب الإدارة العامة لحفظ الاستمارة.',
+      };
+    }
+    const resp = await fetchWithTimeout(resolveApiUrl('/api/content/dynamic-forms'), {
+      method: 'POST',
+      headers,
+      timeoutMs: 10000,
+      body: JSON.stringify(savedTemplate),
+    });
+    const json = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return {
+        ok: false,
+        savedTemplate,
+        error: json?.error || 'تعذر حفظ الاستمارة في قاعدة البيانات، يرجى المحاولة مرة أخرى.',
+      };
+    }
+    return {
+      ok: true,
+      savedTemplate: (json?.savedTemplate as DynamicFormTemplate) || savedTemplate,
+    };
+  } catch (err) {
+    const msg = err instanceof ApiClientError ? err.message : undefined;
+    return {
+      ok: false,
+      savedTemplate,
+      error: msg || 'تعذر حفظ الاستمارة في قاعدة البيانات، يرجى المحاولة مرة أخرى.',
+    };
+  }
 }
 
 export async function deleteDynamicFormTemplate(id: string): Promise<{ ok: boolean; error?: string }> {
-  const ok = await removeDocument(DYNAMIC_FORMS_COLLECTION, id);
-  return { ok: Boolean(ok), error: ok ? undefined : 'تعذر حذف الاستمارة من قاعدة البيانات.' };
+  try {
+    const headers = await buildVerifiedAdminHeaders();
+    if (!headers.Authorization) {
+      return { ok: false, error: 'يلزم تسجيل الدخول بحساب الإدارة العامة لحذف الاستمارة.' };
+    }
+    const resp = await fetchWithTimeout(
+      resolveApiUrl(`/api/content/dynamic-forms/${encodeURIComponent(id)}`),
+      {
+        method: 'DELETE',
+        headers,
+        timeoutMs: 8000,
+      }
+    );
+    const json = await resp.json().catch(() => ({}));
+    return {
+      ok: resp.ok,
+      error: resp.ok ? undefined : json?.error || 'تعذر حذف الاستمارة من قاعدة البيانات.',
+    };
+  } catch {
+    return { ok: false, error: 'تعذر حذف الاستمارة من قاعدة البيانات.' };
+  }
 }
 
 export async function duplicateDynamicFormTemplate(

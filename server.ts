@@ -6,16 +6,10 @@ import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { registerPilgrimJourneyRoutes } from './src/server/pilgrimJourneyApi';
 import { registerGovernanceRoutes, recordServerAuditEvent } from './src/server/governanceApi';
+import { registerMediaRoutes } from './src/server/mediaApi';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const MEDIA_UPLOAD_DIR = path.join(__dirname, 'public', 'uploads', 'media');
-
-try {
-  fs.mkdirSync(MEDIA_UPLOAD_DIR, { recursive: true });
-} catch {
-  // Directory creation handled on demand
-}
 
 function getGenAIClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -120,21 +114,45 @@ import {
   retrieveRelevantChunks,
 } from './src/server/advisorRag';
 import {
-  deleteAdvisorKnowledgeItemServer,
   getAdvisorKnowledgeServer,
   getCampaignSettingsServer,
   getManasikStagesServer,
   getOfficialAnnouncementsServer,
   getPublicPackagesWithStatusServer,
-  listAdvisorInquiriesServer,
   logAdvisorInquiryServer,
-  saveAdvisorKnowledgeItemServer,
   saveCampaignSettingsServer,
   updateSettingsCacheOnly,
   verifyAdminRequest,
 } from './src/server/firestoreRest';
 import { DEFAULT_ADVISOR_CONFIG } from './src/data/initialData';
-import type { AdvisorKnowledgeItem, KnowledgeClassification } from './src/types';
+import { registerAdvisorAdminRoutes } from './src/server/advisorAdminApi';
+import { registerCrmRoutes } from './src/server/crmApi';
+import { registerOperationsRoutes } from './src/server/operationsApi';
+import {
+  createSafeRequestLoggerMiddleware,
+  createStrictCorsMiddleware,
+  createTieredRateLimiter,
+  securityHeadersMiddleware,
+  structuredApiErrorHandler,
+} from './src/server/securityMiddleware';
+import { registerStaffAuthRoutes } from './src/server/staffAuthApi';
+import { registerPilgrimPortalRoutes } from './src/server/pilgrimPortalApi';
+import { registerPilgrimRegistrationRoutes } from './src/server/pilgrimRegistrationApi';
+import { registerAdminCrudRoutes } from './src/server/adminCrudApi';
+import { registerGiftsAndNotificationsRoutes } from './src/server/giftsAndNotificationsApi';
+import { registerPresenceRoutes } from './src/server/presenceApi';
+import { registerRoleWorkspaceRoutes } from './src/server/roleWorkspaceApi';
+import { registerContentAndSeasonsRoutes } from './src/server/contentAndSeasonsApi';
+import {
+  assertCloudStagingFailClosedBoot,
+  buildPerEnvironmentReadinessMatrix,
+  detectRuntimeMetadataServiceAccount,
+  inspectServerAdminSdkReadiness,
+  isAiStudioSandboxContainer,
+  isSandboxServiceAccountEmail,
+  setAiStudioManagedHostActive,
+  verifyLiveCloudReadiness,
+} from './src/server/serverDb';
 
 // Helper that tries gemini-4-hydrogen (or selected Gemini model) and falls back to gemini-3.1-flash-lite
 // IMPORTANT: Never pass deprecated temperature/topP/topK to Gemini 4 models; use thinkingConfig.
@@ -162,40 +180,135 @@ async function generateWithFallback(
   throw lastError;
 }
 
+function resolveServerPort(): number {
+  const portArgIdx = process.argv.findIndex((a) => a === '--port' || a === '-p');
+  if (portArgIdx >= 0 && process.argv[portArgIdx + 1]) {
+    const cliPort = Number(process.argv[portArgIdx + 1]);
+    if (Number.isInteger(cliPort) && cliPort > 0 && cliPort < 65536) {
+      return cliPort;
+    }
+  }
+  const eqArg = process.argv.find((a) => a.startsWith('--port='));
+  if (eqArg) {
+    const cliPort = Number(eqArg.slice('--port='.length));
+    if (Number.isInteger(cliPort) && cliPort > 0 && cliPort < 65536) {
+      return cliPort;
+    }
+  }
+
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  const isDev = process.env.NODE_ENV !== 'production';
+  if (
+    Number.isInteger(envPort) &&
+    envPort > 0 &&
+    envPort < 65536 &&
+    !(isDev && nginxPort > 0 && envPort === nginxPort)
+  ) {
+    return envPort;
+  }
+  return 3000;
+}
+
 async function startServer() {
+  // Detect AI Studio managed Sandbox / Shared App container (`ais-sandbox@*` metadata identity)
+  // so preview/shared deployments boot cleanly in transitional mode while `/api/ready` stays 503 Fail-Closed.
+  const runtimeMetadataSa = await detectRuntimeMetadataServiceAccount();
+  if (
+    isAiStudioSandboxContainer() ||
+    (runtimeMetadataSa && isSandboxServiceAccountEmail(runtimeMetadataSa))
+  ) {
+    setAiStudioManagedHostActive(true);
+  }
+
+  // Enforce Fail-Closed Cloud Staging/Production Guard before opening HTTP traffic
+  try {
+    await assertCloudStagingFailClosedBoot({
+      probeMetadata: async () => runtimeMetadataSa,
+    });
+  } catch (bootErr: any) {
+    if (process.env.QAEM_STRICT_PROCESS_EXIT === '1') {
+      throw bootErr;
+    }
+    console.warn(
+      '[CLOUD READINESS BLOCKED AT BOOT — CONTINUING IN TRANSITIONAL MODE (/api/ready -> 503)]:',
+      bootErr?.message || bootErr
+    );
+    setAiStudioManagedHostActive(true);
+  }
+
   const app = express();
-  const PORT = 3000;
+  const PORT = resolveServerPort();
 
-  // Security Headers Middleware
-  app.use((_req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-XSS-Protection', '1; mode=block');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    next();
+  // Security Headers, Structured JSON Request Logger & Strict Origin-Checked CORS Middleware
+  app.use(securityHeadersMiddleware);
+  app.use('/api', createSafeRequestLoggerMiddleware());
+  app.use('/api', createStrictCorsMiddleware());
+
+  // Server Runtime Health & Readiness Probes (verifies Express API + Firebase Admin SDK + IAM + GCS)
+  app.get('/api/health', (_req, res) => {
+    const dbReadiness = inspectServerAdminSdkReadiness();
+    res.json({
+      ok: true,
+      service: 'al-qaem-portal-api',
+      runtime: 'express-node',
+      env: process.env.NODE_ENV || 'development',
+      cloudMode: dbReadiness.cloudMode,
+      timestamp: new Date().toISOString(),
+      sessionSecretConfigured: Boolean((process.env.SESSION_SIGNING_SECRET || '').trim()),
+      firestoreDriverMode: dbReadiness.driverMode,
+      storageMode: dbReadiness.storageMode,
+    });
   });
 
-  // In-memory rate limiter per IP to prevent API spam and brute-force attacks
-  const ipRequestCounts = new Map<string, { count: number; resetTime: number }>();
-  app.use('/api', (req, res, next) => {
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
-    const now = Date.now();
-    const entry = ipRequestCounts.get(ip);
-
-    if (!entry || now > entry.resetTime) {
-      ipRequestCounts.set(ip, { count: 1, resetTime: now + 60000 });
-      return next();
+  app.get('/api/ready', async (_req, res) => {
+    try {
+      const readiness = await verifyLiveCloudReadiness();
+      const environments = buildPerEnvironmentReadinessMatrix(readiness);
+      res.status(readiness.ready ? 200 : 503).json({
+        ok: readiness.ready,
+        ready: readiness.ready,
+        service: 'al-qaem-portal-api',
+        cloudMode: readiness.cloudMode,
+        driverMode: readiness.driverMode,
+        projectId: readiness.projectId,
+        firestoreDatabaseId: readiness.firestoreDatabaseId,
+        storageBucket: readiness.storageBucket,
+        adminPackageInstalled: readiness.adminPackageInstalled,
+        adcDedicatedSaConfigured: readiness.adcDedicatedSaConfigured,
+        sandboxAccountRejected: readiness.sandboxAccountRejected,
+        requiredPermissionsStatus: readiness.requiredPermissionsStatus,
+        storageMode: readiness.storageMode,
+        secretManagerConfigured: readiness.secretManagerConfigured,
+        staticKeyfileRejected: readiness.staticKeyfileRejected,
+        staticKeyfileDetected: readiness.staticKeyfileDetected,
+        staticKeyfilePolicyEnforced: readiness.staticKeyfilePolicyEnforced,
+        staticKeyfileStatus: readiness.staticKeyfileStatus,
+        staticKeyfileExplanationAr: readiness.staticKeyfileExplanationAr,
+        failClosedBlockingReasons: readiness.failClosedBlockingReasons,
+        blockerReason: readiness.blockerReason,
+        environments,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err: any) {
+      res.status(503).json({
+        ok: false,
+        ready: false,
+        error: String(err?.message || 'Readiness check failed').slice(0, 180),
+        timestamp: new Date().toISOString(),
+      });
     }
-
-    if (entry.count > 120) {
-      res.status(429).json({ error: 'تم تجاوز الحد المسموح للطلبات. يرجى الانتظار قليلاً والمحاولة مجدداً.' });
-      return;
-    }
-
-    entry.count += 1;
-    next();
   });
 
-  app.use(express.json({ limit: '50mb' }));
+  // Tiered per-IP & per-route rate limiting (strict brute-force protection on auth/lookup routes)
+  app.use('/api', createTieredRateLimiter());
+
+  // Scoped JSON payload limits: 45MB ONLY on media upload & ID scan routes; 2MB default for all other APIs
+  const largePayloadParser = express.json({ limit: '45mb' });
+  app.use('/api/media/upload', largePayloadParser);
+  app.use('/api/media/signed-upload', largePayloadParser);
+  app.use('/api/gemini/scan-id-card', largePayloadParser);
+  app.use(express.json({ limit: '2mb' }));
 
   // 1. Scan & Extract Saudi National ID / Iqama Card + Bounding Box for Document Cropping
   app.post('/api/gemini/scan-id-card', async (req, res) => {
@@ -426,63 +539,6 @@ async function startServer() {
     }
   });
 
-  // 2. Audit Payment Receipt
-  app.post('/api/gemini/audit-receipt', async (req, res) => {
-    try {
-      const { imageBase64, expectedAmount, pilgrimName } = req.body || {};
-      if (!imageBase64) {
-        res.status(400).json({ error: 'صورة الإيصال مطلوبة.' });
-        return;
-      }
-
-      const ai = getGenAIClient();
-      if (!ai) {
-        res.status(503).json({ error: 'يتطلب فحص الإيصال آلياً تفعيل مفتاح Gemini API في لوحة الإعدادات (Settings > Secrets).' });
-        return;
-      }
-      const { mimeType, data } = await parseBase64Image(imageBase64);
-
-      const prompt = `
-أنت خبير تدقيق مالي ومحاسبي لقافلة القائم للحج والعمرة.
-المطلوب منك فحص صورة إيصال أو حوالة التحويل البنكي المرفقة لحساب الحاج (${pilgrimName}).
-السعر المتوقع المطلوب لسداد الباقة هو: (${expectedAmount}) ريال سعودي.
-قم بتحليل الصورة واستخراج البيانات المحاسبية بدقة متناهية.
-`;
-
-      const { response } = await generateWithFallback(ai, {
-        contents: {
-          parts: [
-            { inlineData: { mimeType, data } },
-            { text: prompt },
-          ],
-        },
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              transferAmount: { type: Type.NUMBER },
-              bankName: { type: Type.STRING },
-              beneficiaryName: { type: Type.STRING },
-              senderName: { type: Type.STRING },
-              referenceNumber: { type: Type.STRING },
-              transactionDate: { type: Type.STRING },
-              confidence: { type: Type.STRING },
-              notes: { type: Type.STRING },
-            },
-          },
-        },
-      });
-
-      const jsonText = (response.text ?? '{}').trim();
-      res.json(JSON.parse(jsonText));
-    } catch (error: any) {
-      console.error('Error in /api/gemini/audit-receipt:', error);
-      res.status(500).json({
-        error: error?.message || 'تعذر فحص الإيصال آلياً.',
-      });
-    }
-  });
 
   // ============================================================================
   // 2B. Campaign Settings GET / PUT / POST Routes (Solves GET /settings/campaign cleanly)
@@ -833,348 +889,10 @@ async function startServer() {
   // ============================================================================
   // 3B. Admin Governance APIs for Advisor Knowledge Base & Inquiry Logs (RBAC)
   // ============================================================================
-  const VALID_CLASSIFICATIONS = new Set<KnowledgeClassification>([
-    'Public',
-    'Approved',
-    'Admin Only',
-    'Confidential',
-  ]);
+  registerAdvisorAdminRoutes(app);
 
-  app.get('/api/advisor/knowledge', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
-    if (!authCheck.authorized || !authCheck.admin?.canManageAdvisor) {
-      res.status(authCheck.authorized ? 403 : authCheck.status).json({ error: authCheck.error || 'غير مصرح بالوصول.' });
-      return;
-    }
-    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-    const items = await getAdvisorKnowledgeServer(token);
-    res.json({ items });
-  });
-
-  app.post('/api/advisor/knowledge', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
-    if (!authCheck.authorized || !authCheck.admin?.canManageAdvisor) {
-      res.status(authCheck.authorized ? 403 : authCheck.status).json({ error: authCheck.error || 'غير مصرح بالتعديل.' });
-      return;
-    }
-    const body = req.body || {};
-    if (!body.title || !body.content) {
-      res.status(400).json({ error: 'العنوان والمحتوى مطلوبان.' });
-      return;
-    }
-    const requestedApproved =
-      body.isApprovedForAdvisor !== undefined ? Boolean(body.isApprovedForAdvisor) : true;
-    const classification: KnowledgeClassification = VALID_CLASSIFICATIONS.has(body.classification)
-      ? body.classification
-      : requestedApproved
-      ? 'Approved'
-      : 'Admin Only';
-
-    const nowIso = new Date().toISOString();
-    const isApprovedForAdvisor =
-      classification === 'Confidential' || classification === 'Admin Only'
-        ? false
-        : requestedApproved;
-
-    const item: AdvisorKnowledgeItem = {
-      id: body.id || `akb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      title: String(body.title).trim().slice(0, 250),
-      content: String(body.content).trim().slice(0, 12000),
-      summary: body.summary ? String(body.summary).trim().slice(0, 400) : '',
-      category: String(body.category || 'تعليمات عامة').trim().slice(0, 120),
-      sourceType: 'admin_knowledge',
-      sourceUrl: String(body.sourceUrl || '/#ai-advisor').trim().slice(0, 300),
-      pageTitle: String(body.pageTitle || 'بنك المعلومات').trim().slice(0, 150),
-      classification,
-      isApprovedForAdvisor,
-      isPublicVisible:
-        classification === 'Confidential' || classification === 'Admin Only'
-          ? false
-          : body.isPublicVisible !== undefined
-          ? Boolean(body.isPublicVisible)
-          : isApprovedForAdvisor,
-      disabledInAdvisor: Boolean(body.disabledInAdvisor),
-      approvedBy: isApprovedForAdvisor ? authCheck.admin.adminName : '',
-      approvedAt: isApprovedForAdvisor ? nowIso : '',
-      createdAt: String(body.createdAt || nowIso),
-      updatedAt: nowIso,
-      tags: Array.isArray(body.tags) ? body.tags.map(String).slice(0, 15) : [],
-    };
-
-    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-    const saved = await saveAdvisorKnowledgeItemServer(item, token);
-    if (!saved.ok) {
-      res.status(502).json({ error: saved.error, item });
-      return;
-    }
-    res.json({ ok: true, item });
-  });
-
-  app.patch('/api/advisor/knowledge/:id', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
-    if (!authCheck.authorized || !authCheck.admin?.canManageAdvisor) {
-      res.status(authCheck.authorized ? 403 : authCheck.status).json({ error: authCheck.error || 'غير مصرح بالتعديل.' });
-      return;
-    }
-    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-    const list = await getAdvisorKnowledgeServer(token);
-    const existing = list.find((i) => i.id === req.params.id);
-    if (!existing) {
-      res.status(404).json({ error: 'السجل غير موجود.' });
-      return;
-    }
-
-    const patch = req.body || {};
-    let nextClass: KnowledgeClassification = VALID_CLASSIFICATIONS.has(patch.classification)
-      ? patch.classification
-      : existing.classification;
-
-    // If admin explicitly turns on isApprovedForAdvisor and classification was Admin Only, upgrade to Approved
-    if (
-      patch.isApprovedForAdvisor === true &&
-      !patch.classification &&
-      (nextClass === 'Admin Only' || nextClass === 'Confidential')
-    ) {
-      nextClass = 'Approved';
-    }
-
-    const isRestricted = nextClass === 'Confidential' || nextClass === 'Admin Only';
-    const nextApproved = isRestricted
-      ? false
-      : patch.isApprovedForAdvisor !== undefined
-      ? Boolean(patch.isApprovedForAdvisor)
-      : existing.isApprovedForAdvisor;
-
-    const nowIso = new Date().toISOString();
-    const updated: AdvisorKnowledgeItem = {
-      ...existing,
-      ...patch,
-      id: existing.id,
-      classification: nextClass,
-      isApprovedForAdvisor: nextApproved,
-      disabledInAdvisor:
-        patch.disabledInAdvisor !== undefined
-          ? Boolean(patch.disabledInAdvisor)
-          : !nextApproved
-          ? true
-          : false,
-      isPublicVisible: isRestricted
-        ? false
-        : patch.isPublicVisible !== undefined
-        ? Boolean(patch.isPublicVisible)
-        : existing.isPublicVisible,
-      approvedBy: nextApproved ? existing.approvedBy || authCheck.admin.adminName : '',
-      approvedAt: nextApproved ? existing.approvedAt || nowIso : '',
-      updatedAt: nowIso,
-    };
-
-    const saved = await saveAdvisorKnowledgeItemServer(updated, token);
-    if (!saved.ok) {
-      res.status(502).json({ error: saved.error });
-      return;
-    }
-    res.json({ ok: true, item: updated });
-  });
-
-  app.delete('/api/advisor/knowledge/:id', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
-    if (!authCheck.authorized || !authCheck.admin?.canManageAdvisor) {
-      res.status(authCheck.authorized ? 403 : authCheck.status).json({ error: authCheck.error || 'غير مصرح بالحذف.' });
-      return;
-    }
-    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-    const deleted = await deleteAdvisorKnowledgeItemServer(req.params.id, token);
-    if (!deleted.ok) {
-      res.status(502).json({ error: deleted.error });
-      return;
-    }
-    res.json({ ok: true });
-  });
-
-  app.get('/api/advisor/inquiries', async (req, res) => {
-    const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
-    if (!authCheck.authorized || !authCheck.admin?.canManageAdvisor) {
-      res.status(authCheck.authorized ? 403 : authCheck.status).json({ error: authCheck.error || 'غير مصرح بعرض سجل الاستفسارات.' });
-      return;
-    }
-    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-    const items = await listAdvisorInquiriesServer(token);
-    res.json({ items });
-  });
-
-  // 4. Resolve External Cloud Links (e.g., tmpfiles.org signed streaming links)
-  app.get('/api/media/resolve-external', async (req, res) => {
-    try {
-      const rawUrl = String(req.query.url || '').trim();
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(rawUrl);
-      } catch {
-        res.status(400).json({ error: 'الرابط غير صالح' });
-        return;
-      }
-
-      // Restrict strictly to tmpfiles.org domain
-      const host = parsedUrl.hostname.toLowerCase();
-      if (host !== 'tmpfiles.org' && host !== 'www.tmpfiles.org') {
-        res.json({ resolvedUrl: rawUrl });
-        return;
-      }
-
-      const pageUrl = rawUrl.replace('https://tmpfiles.org/dl/', 'https://tmpfiles.org/');
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 6000);
-      try {
-        const htmlResp = await fetch(pageUrl, { signal: controller.signal });
-        const html = await htmlResp.text();
-        const match = html.match(/https:\/\/tmpfiles\.org\/dl\/[^"'\s>]+/i);
-        res.json({ resolvedUrl: match ? match[0] : rawUrl });
-      } finally {
-        clearTimeout(timeout);
-      }
-    } catch {
-      res.json({ resolvedUrl: String(req.query.url || '') });
-    }
-  });
-
-  // 5. Persistent Binary Media Storage Endpoints (Zero-Base64 in Firestore)
-  app.use(
-    '/uploads/media',
-    express.static(MEDIA_UPLOAD_DIR, {
-      maxAge: '365d',
-      immutable: true,
-    })
-  );
-
-  app.post('/api/media/upload', async (req, res) => {
-    try {
-      const { fileHash, mimeType, base64Data, isThumbnail } = req.body || {};
-      if (!fileHash || !base64Data || typeof base64Data !== 'string') {
-        res.status(400).json({ error: 'بيانات ملف الوسائط غير مكتملة.' });
-        return;
-      }
-
-      const cleanHash = String(fileHash).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
-      if (!cleanHash) {
-        res.status(400).json({ error: 'بصمة الملف غير صالحة.' });
-        return;
-      }
-
-      const allowedMimes: Record<string, string> = {
-        'image/webp': 'webp',
-        'image/jpeg': 'jpg',
-        'image/png': 'png',
-        'image/avif': 'avif',
-        'application/pdf': 'pdf',
-        'video/mp4': 'mp4',
-        'video/webm': 'webm',
-        'video/quicktime': 'mov',
-        'audio/mpeg': 'mp3',
-        'audio/mp3': 'mp3',
-        'audio/mp4': 'm4a',
-        'audio/x-m4a': 'm4a',
-        'audio/aac': 'aac',
-        'audio/wav': 'wav',
-        'audio/x-wav': 'wav',
-        'audio/ogg': 'ogg',
-        'audio/webm': 'weba',
-      };
-      const cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
-      const ext = allowedMimes[cleanMime];
-      if (!ext) {
-        res.status(400).json({ error: 'صيغة الملف غير مدعومة للرفع. يرجى اختيار صورة أو ملف PDF.' });
-        return;
-      }
-      const suffix = isThumbnail ? '_thumb' : '';
-      const storedFileName = `${cleanHash}${suffix}.${ext}`;
-      const fullPath = path.join(MEDIA_UPLOAD_DIR, storedFileName);
-
-      fs.mkdirSync(MEDIA_UPLOAD_DIR, { recursive: true });
-
-      const cleanBase64 = base64Data.includes(';base64,')
-        ? base64Data.split(';base64,')[1] || ''
-        : base64Data;
-      const buffer = Buffer.from(cleanBase64, 'base64');
-
-      // Validate max size: 35MB video, 15MB short audio, 2MB PDF receipt, 10MB image
-      const isVideo = cleanMime.startsWith('video/');
-      const isAudio = cleanMime.startsWith('audio/');
-      const isPdf = cleanMime === 'application/pdf';
-      const maxBytes = isVideo
-        ? 35 * 1024 * 1024
-        : isAudio
-        ? 15 * 1024 * 1024
-        : isPdf
-        ? 2 * 1024 * 1024
-        : 10 * 1024 * 1024;
-      if (buffer.byteLength === 0 || buffer.byteLength > maxBytes) {
-        res.status(413).json({
-          error: isPdf
-            ? 'حجم ملف PDF يتجاوز الحد الأقصى المسموح به (2 ميجابايت).'
-            : isAudio
-            ? 'حجم التسجيل الصوتي يتجاوز الحد الأقصى المسموح به (15 ميجابايت للتسجيلات القصيرة).'
-            : 'حجم الملف يتجاوز الحد الأقصى المسموح للتخزين.',
-        });
-        return;
-      }
-
-      if (!fs.existsSync(fullPath)) {
-        await fs.promises.writeFile(fullPath, buffer);
-      }
-
-      res.json({
-        url: `/uploads/media/${storedFileName}`,
-        storagePath: `uploads/media/${storedFileName}`,
-        sizeBytes: buffer.byteLength,
-        deduplicated: fs.existsSync(fullPath),
-      });
-    } catch (err: any) {
-      console.error('Error in /api/media/upload:', err);
-      res.status(500).json({ error: err?.message || 'تعذر حفظ ملف الوسائط.' });
-    }
-  });
-
-  app.post('/api/media/delete', async (req, res) => {
-    try {
-      const authCheck = await verifyAdminRequest(req, { requireSignedToken: true });
-      if (!authCheck.authorized || !authCheck.admin) {
-        await recordServerAuditEvent({
-          admin: null,
-          category: 'الأمان والمصادقة',
-          action: 'رفض محاولة حذف ملف وسائط بدون مصادقة إدارية',
-          target: String(req.body?.storagePath || '/api/media/delete'),
-          result: 'مرفوض أمنياً',
-        });
-        res.status(authCheck.status).json({ error: authCheck.error || 'غير مصرح بحذف ملفات الوسائط.' });
-        return;
-      }
-
-      const { storagePath } = req.body || {};
-      if (!storagePath || typeof storagePath !== 'string') {
-        res.status(400).json({ error: 'مسار الملف مطلوب.' });
-        return;
-      }
-      const baseName = path.basename(storagePath);
-      if (!baseName || baseName.includes('..')) {
-        res.status(400).json({ error: 'مسار الملف غير صالح.' });
-        return;
-      }
-      const fullPath = path.join(MEDIA_UPLOAD_DIR, baseName);
-      if (fs.existsSync(fullPath)) {
-        await fs.promises.unlink(fullPath);
-      }
-      await recordServerAuditEvent({
-        admin: authCheck.admin,
-        category: 'المشرفين والإعدادات',
-        action: 'حذف ملف وسائط مادي من الخادم',
-        target: baseName,
-        result: 'نجاح',
-      });
-      res.json({ deleted: true });
-    } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'تعذر حذف الملف القديم.' });
-    }
-  });
+  // 4 & 5. Hardened Media Storage, Signed Upload/Download URLs, Magic-Byte & Scope Enforcement
+  registerMediaRoutes(app);
 
   // 6. Client Google Maps JS SDK key resolution from runtime secrets
   app.get('/api/maps/config', (_req, res) => {
@@ -1193,6 +911,28 @@ async function startServer() {
 
   // 8. Governance, Server-Side RBAC Verification, Audit Logs & Sandbox Restore Verification API
   registerGovernanceRoutes(app);
+
+  // 9. Phase 4 (CRM) & Phase 5 (Operations & Bulk Import) Server-Enforced APIs
+  registerCrmRoutes(app);
+  registerOperationsRoutes(app);
+
+  // 10. Phase 6 & 6-B Hardened Staff Auth, Pilgrim Portal, Registration, Admin CRUD, Gifts & Notifications APIs
+  registerStaffAuthRoutes(app);
+  registerPilgrimPortalRoutes(app);
+  registerPilgrimRegistrationRoutes(app);
+  registerAdminCrudRoutes(app);
+  registerGiftsAndNotificationsRoutes(app);
+  registerPresenceRoutes(app);
+  registerRoleWorkspaceRoutes(app);
+  registerContentAndSeasonsRoutes(app);
+
+  // Guarantee `/api/*` NEVER falls through to SPA index.html
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'نقطة النهاية المطلوبة غير موجودة.' });
+  });
+
+  // Structured non-leaking API error handler
+  app.use('/api', structuredApiErrorHandler);
 
   const DEFAULT_OG_ORIGIN = 'https://ais-pre-j2kqpoq5tdrni7mcax3qqk-64240953261.europe-west2.run.app';
   const resolvePublicOrigin = (req: express.Request): string => {
@@ -1226,7 +966,7 @@ async function startServer() {
       : '';
 
     app.use(express.static(distPath, { index: false }));
-    app.get('*all', (req, res) => {
+    app.get('*', (req, res) => {
       if (cachedIndexHtml) {
         const publicOrigin = resolvePublicOrigin(req);
         const hydratedHtml = cachedIndexHtml.split(DEFAULT_OG_ORIGIN).join(publicOrigin);

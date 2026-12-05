@@ -94,14 +94,18 @@ export const PilgrimManasikTracker: React.FC<PilgrimManasikTrackerProps> = ({
   // Subscribe live to THIS pilgrim's personal cloud progress record in Firestore
   useEffect(() => {
     const unsub = subscribeToPilgrimManasikProgress(
-      { nationalId: pilgrim.nationalId, pilgrimId: pilgrim.id },
+      {
+        nationalId: pilgrim.nationalId,
+        pilgrimId: pilgrim.id,
+        registrationReference: pilgrim.registrationReference,
+      },
       (ids, cloudOk) => {
         setCompletedIds(ids);
         setSyncedFromCloud(cloudOk);
       }
     );
     return () => unsub();
-  }, [pilgrim.nationalId, pilgrim.id]);
+  }, [pilgrim.nationalId, pilgrim.id, pilgrim.registrationReference]);
 
   // Only enabled stages and enabled rituals appear and count in progress
   const enabledStages = useMemo(() => {
@@ -172,6 +176,7 @@ export const PilgrimManasikTracker: React.FC<PilgrimManasikTrackerProps> = ({
     await savePilgrimManasikProgress({
       nationalId: pilgrim.nationalId,
       pilgrimId: pilgrim.id,
+      registrationReference: pilgrim.registrationReference,
       completedRitualIds: next,
     });
   };
@@ -182,6 +187,7 @@ export const PilgrimManasikTracker: React.FC<PilgrimManasikTrackerProps> = ({
     await savePilgrimManasikProgress({
       nationalId: pilgrim.nationalId,
       pilgrimId: pilgrim.id,
+      registrationReference: pilgrim.registrationReference,
       completedRitualIds: [],
     });
   };

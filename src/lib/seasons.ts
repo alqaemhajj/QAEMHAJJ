@@ -1,21 +1,13 @@
 import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  onSnapshot,
-  setDoc,
-  arrayUnion,
-  arrayRemove,
-} from 'firebase/firestore';
-import { db } from './firebase';
-import {
   CampaignSettings,
   HajjSeason,
   SeasonAuditEntry,
   SeasonStatus,
 } from '../types';
-import { setDocument } from './db';
+import { createServerPollingSubscription, SECONDARY_CATALOG_POLL_MS } from './adminApiClient';
+import { resolveApiUrl } from './apiClient';
+import { buildVerifiedAdminHeaders } from './governanceDb';
+import { fetchWithTimeout } from '../utils/safeFetch';
 
 export function extractHijriYear(seasonIdOrYear?: string): string {
   if (!seasonIdOrYear) return '1448';
@@ -62,112 +54,39 @@ function appendAuditHistory(
 }
 
 /**
- * Ensures initial seasons (`season-1448` active and `season-1447` archived) exist once if `seasons` collection is empty.
- * Never overwrites existing seasons once present.
+ * Server auto-seeds initial seasons (`season-1448` & `season-1447`) via GET /api/content/seasons.
  */
-let initialSeasonsSeeded = false;
-export async function ensureInitialSeasonsOnce(params?: {
+export async function ensureInitialSeasonsOnce(_params?: {
   activeYear?: string;
   packageIds?: string[];
   announcementIds?: string[];
-  pilgrimIds?: string[];
-  mediaAssetIds?: string[];
 }): Promise<void> {
-  if (initialSeasonsSeeded) return;
-  initialSeasonsSeeded = true;
-
   try {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    const snap = await getDocs(collection(db, 'seasons'));
-    if (snap.docs.length > 0) return;
-
-    const nowIso = new Date().toISOString();
-    const activeYear = extractHijriYear(params?.activeYear || '1448');
-    const activeId = normalizeSeasonId(activeYear);
-
-    const activeSeason: HajjSeason = {
-      id: activeId,
-      hijriYear: activeYear,
-      name: `حج ${activeYear}هـ`,
-      startDate: '2026-06-01',
-      endDate: '2026-12-30',
-      status: 'active',
-      protectArchivedMedia: true,
-      retentionDays: 365,
-      notes: 'الموسم التشغيلي النشط حالياً',
-      linkedPackageIds: params?.packageIds || [],
-      linkedAnnouncementIds: params?.announcementIds || [],
-      linkedPilgrimIds: params?.pilgrimIds || [],
-      linkedMediaAssetIds: params?.mediaAssetIds || [],
-      history: [
-        buildAuditEntry(
-          'تهيئة الموسم النشط',
-          `تم تأسيس سجل موسم حج ${activeYear}هـ وربطه بالباقات والحجاج النشطين`,
-          'النظام المركزي'
-        ),
-      ],
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    const prevYearNum = Number(activeYear) - 1;
-    const prevYear = Number.isFinite(prevYearNum) && prevYearNum > 1400 ? String(prevYearNum) : '1447';
-    const archivedSeason: HajjSeason = {
-      id: normalizeSeasonId(prevYear),
-      hijriYear: prevYear,
-      name: `حج ${prevYear}هـ`,
-      startDate: '2025-05-01',
-      endDate: '2025-11-30',
-      status: 'archived',
-      protectArchivedMedia: true,
-      retentionDays: 730,
-      notes: 'أرشيف الموسم السابق — محفوظ بجميع ملفاته وصوره للرجوع وإعادة الاستخدام',
-      linkedPackageIds: [],
-      linkedAnnouncementIds: [],
-      linkedPilgrimIds: [],
-      linkedMediaAssetIds: [],
-      history: [
-        buildAuditEntry(
-          'أرشفة الموسم السابق',
-          `تم حفظ أرشيف موسم حج ${prevYear}هـ مع تفعيل سياسة حماية الوسائط`,
-          'النظام المركزي'
-        ),
-      ],
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    await setDocument('seasons', activeSeason.id, activeSeason);
-    await setDocument('seasons', archivedSeason.id, archivedSeason);
-  } catch (err) {
-    console.warn('Season initialization notice:', err);
+    await getSeasons();
+  } catch {
+    // non-blocking
   }
 }
 
 export async function getSeasons(): Promise<HajjSeason[]> {
+  if (typeof fetch !== 'function') return [];
   try {
-    const snap = await getDocs(collection(db, 'seasons'));
-    return snap.docs
-      .map((d) => ({ ...(d.data() as HajjSeason), id: d.id }))
-      .sort((a, b) => Number(b.hijriYear || 0) - Number(a.hijriYear || 0));
+    const resp = await fetchWithTimeout(resolveApiUrl('/api/content/seasons'), {
+      method: 'GET',
+      timeoutMs: 8000,
+    });
+    if (!resp.ok) return [];
+    const json = await resp.json().catch(() => ({}));
+    return Array.isArray(json?.seasons) ? (json.seasons as HajjSeason[]) : [];
   } catch {
     return [];
   }
 }
 
 export function subscribeToSeasons(callback: (seasons: HajjSeason[]) => void): () => void {
-  return onSnapshot(
-    collection(db, 'seasons'),
-    (snap) => {
-      const list = snap.docs
-        .map((d) => ({ ...(d.data() as HajjSeason), id: d.id }))
-        .sort((a, b) => Number(b.hijriYear || 0) - Number(a.hijriYear || 0));
-      callback(list);
-    },
-    (err) => {
-      console.warn('Seasons subscription notice:', err);
-    }
-  );
+  return createServerPollingSubscription(getSeasons, callback, {
+    intervalMs: SECONDARY_CATALOG_POLL_MS,
+  });
 }
 
 export async function saveSeason(
@@ -194,8 +113,19 @@ export async function saveSeason(
     updatedAt: nowIso,
   };
 
-  const res = await setDocument('seasons', payload.id, payload);
-  return res.confirmed;
+  try {
+    const headers = await buildVerifiedAdminHeaders();
+    if (!headers.Authorization) return false;
+    const resp = await fetchWithTimeout(resolveApiUrl('/api/content/seasons'), {
+      method: 'POST',
+      headers,
+      timeoutMs: 8000,
+      body: JSON.stringify(payload),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function updateSeasonStatus(
@@ -231,7 +161,6 @@ export async function activateSeasonAcrossSystem(params: {
     actorName = 'المدير العام',
   } = params;
 
-  // Mark previous active seasons as 'completed' unless they were already archived
   for (const s of allSeasons) {
     if (s.id !== targetSeason.id && s.status === 'active') {
       await saveSeason(
@@ -267,9 +196,6 @@ export async function activateSeasonAcrossSystem(params: {
   return ok;
 }
 
-/**
- * Links a package, announcement, pilgrim, or mediaAsset to a season safely.
- */
 export async function linkEntityToSeason(params: {
   seasonIdOrYear?: string;
   entityType: 'package' | 'announcement' | 'pilgrim' | 'mediaAsset';
@@ -277,85 +203,18 @@ export async function linkEntityToSeason(params: {
   note?: string;
   actorName?: string;
 }): Promise<void> {
-  const { seasonIdOrYear = '1448', entityType, entityId, note, actorName = 'النظام' } = params;
-  if (!entityId) return;
-
-  const seasonId = normalizeSeasonId(seasonIdOrYear);
-  const hijriYear = extractHijriYear(seasonIdOrYear);
-  const seasonRef = doc(db, 'seasons', seasonId);
-
-  const fieldMap = {
-    package: 'linkedPackageIds',
-    announcement: 'linkedAnnouncementIds',
-    pilgrim: 'linkedPilgrimIds',
-    mediaAsset: 'linkedMediaAssetIds',
-  } as const;
-  const fieldName = fieldMap[entityType];
-
+  if (!params.entityId) return;
   try {
-    const snap = await getDoc(seasonRef);
-    const nowIso = new Date().toISOString();
-
-    if (!snap.exists()) {
-      const freshSeason: HajjSeason = {
-        id: seasonId,
-        hijriYear,
-        name: `حج ${hijriYear}هـ`,
-        startDate: `${new Date().getFullYear()}-01-01`,
-        endDate: `${new Date().getFullYear()}-12-30`,
-        status: hijriYear === '1448' ? 'active' : 'archived',
-        protectArchivedMedia: true,
-        retentionDays: 365,
-        linkedPackageIds: entityType === 'package' ? [entityId] : [],
-        linkedAnnouncementIds: entityType === 'announcement' ? [entityId] : [],
-        linkedPilgrimIds: entityType === 'pilgrim' ? [entityId] : [],
-        linkedMediaAssetIds: entityType === 'mediaAsset' ? [entityId] : [],
-        history: [
-          buildAuditEntry(
-            `ربط سجل بالموسم (${entityType})`,
-            note || `معرف العنصر: ${entityId}`,
-            actorName
-          ),
-        ],
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-      await setDoc(seasonRef, freshSeason, { merge: true });
-      return;
-    }
-
-    const existing = snap.data() as HajjSeason;
-    const currentList = (existing[fieldName] as string[] | undefined) || [];
-    if (currentList.includes(entityId)) return;
-
-    const updatedHistory = appendAuditHistory(
-      existing.history,
-      buildAuditEntry(
-        `ربط ${
-          entityType === 'package'
-            ? 'باقة'
-            : entityType === 'announcement'
-            ? 'تعميم'
-            : entityType === 'pilgrim'
-            ? 'حاج'
-            : 'ملف وسائط'
-        } بالموسم`,
-        note || `المعرف: ${entityId}`,
-        actorName
-      )
-    );
-
-    await setDoc(
-      seasonRef,
-      {
-        [fieldName]: arrayUnion(entityId),
-        history: updatedHistory,
-        updatedAt: nowIso,
-      },
-      { merge: true }
-    );
-  } catch (err) {
-    console.warn('Season link notice:', err);
+    const headers = await buildVerifiedAdminHeaders();
+    if (!headers.Authorization) return;
+    await fetchWithTimeout(resolveApiUrl('/api/content/seasons/link'), {
+      method: 'POST',
+      headers,
+      timeoutMs: 6000,
+      body: JSON.stringify(params),
+    });
+  } catch {
+    // Non-blocking
   }
 }
 
@@ -366,57 +225,21 @@ export async function unlinkEntityFromSeason(params: {
   note?: string;
   actorName?: string;
 }): Promise<void> {
-  const { seasonIdOrYear = '1448', entityType, entityId, note, actorName = 'النظام' } = params;
-  if (!entityId) return;
-
-  const seasonId = normalizeSeasonId(seasonIdOrYear);
-  const seasonRef = doc(db, 'seasons', seasonId);
-  const fieldMap = {
-    package: 'linkedPackageIds',
-    announcement: 'linkedAnnouncementIds',
-    pilgrim: 'linkedPilgrimIds',
-    mediaAsset: 'linkedMediaAssetIds',
-  } as const;
-  const fieldName = fieldMap[entityType];
-
+  if (!params.entityId) return;
   try {
-    const snap = await getDoc(seasonRef);
-    if (!snap.exists()) return;
-    const existing = snap.data() as HajjSeason;
-    const updatedHistory = appendAuditHistory(
-      existing.history,
-      buildAuditEntry(
-        `فك ارتباط ${
-          entityType === 'package'
-            ? 'باقة'
-            : entityType === 'announcement'
-            ? 'تعميم'
-            : entityType === 'pilgrim'
-            ? 'حاج'
-            : 'ملف وسائط'
-        } من الموسم`,
-        note || `المعرف: ${entityId}`,
-        actorName
-      )
-    );
-
-    await setDoc(
-      seasonRef,
-      {
-        [fieldName]: arrayRemove(entityId),
-        history: updatedHistory,
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    );
-  } catch (err) {
-    console.warn('Season unlink notice:', err);
+    const headers = await buildVerifiedAdminHeaders();
+    if (!headers.Authorization) return;
+    await fetchWithTimeout(resolveApiUrl('/api/content/seasons/unlink'), {
+      method: 'POST',
+      headers,
+      timeoutMs: 6000,
+      body: JSON.stringify(params),
+    });
+  } catch {
+    // Non-blocking
   }
 }
 
-/**
- * Returns all season IDs/years and linked media asset IDs that are protected by active or archived retention policies.
- */
 export async function getProtectedSeasonMediaMap(): Promise<{
   protectedSeasonIds: Set<string>;
   protectedMediaAssetIds: Set<string>;
@@ -440,7 +263,10 @@ export async function getProtectedSeasonMediaMap(): Promise<{
         if (s.hijriYear) protectedSeasonIds.add(s.hijriYear);
         (s.linkedMediaAssetIds || []).forEach((mid) => protectedMediaAssetIds.add(mid));
       }
-      seasonRetentionDaysById.set(sId, Number(s.retentionDays || (s.status === 'archived' ? 730 : 365)));
+      seasonRetentionDaysById.set(
+        sId,
+        Number(s.retentionDays || (s.status === 'archived' ? 730 : 365))
+      );
     }
   } catch {
     // non-fatal

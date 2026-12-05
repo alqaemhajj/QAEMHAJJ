@@ -15,8 +15,6 @@ import {
   Square,
   RotateCcw,
 } from 'lucide-react';
-import { toPng } from 'html-to-image';
-import { jsPDF } from 'jspdf';
 import type ExcelJS from 'exceljs';
 import { ReligiousGuide } from '../../types/religiousGuidance';
 import {
@@ -351,6 +349,10 @@ export const MutawwifReportStudioModal: React.FC<MutawwifReportStudioModalProps>
     setNotice(null);
 
     try {
+      const [{ toPng }, { jsPDF }] = await Promise.all([
+        import('html-to-image'),
+        import('jspdf'),
+      ]);
       const pdf = new jsPDF({
         orientation: pdfOrientation,
         unit: 'mm',

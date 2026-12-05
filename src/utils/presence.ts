@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { subscribeToCollection, getDocument, setDocument } from '../lib/db';
+import { getAdminAuthHeaders } from '../lib/adminApiClient';
+import { resolveApiUrl, SERVER_API_REQUIRED_ERROR } from '../lib/apiClient';
 import { AdminUser } from '../types';
 import { safeSessionStorage, safeStorage } from './safeStorage';
 
@@ -27,21 +28,32 @@ function getVisitorSessionId(): string {
 }
 
 export async function resetVisitorStats(): Promise<boolean> {
-  try {
-    await setDocument('siteStats', 'global', { totalCount: 0 });
-    if (typeof window !== 'undefined') {
-      safeSessionStorage.removeItem('qaem_total_counted');
-      safeStorage.removeItem('qaem_total_visitors');
-    }
-    return true;
-  } catch (err) {
-    console.error('Error resetting visitor stats:', err);
-    if (typeof window !== 'undefined') {
-      safeStorage.setItem('qaem_total_visitors', '0');
-      safeSessionStorage.removeItem('qaem_total_counted');
-    }
-    return true;
+  if (typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
   }
+  const headers = await getAdminAuthHeaders();
+  if (!headers.Authorization) {
+    throw new Error('انتهت صلاحية الجلسة الإدارية. يرجى تسجيل الدخول مجدداً.');
+  }
+
+  const res = await fetch(resolveApiUrl('/api/presence/visitor/reset'), {
+    method: 'POST',
+    headers,
+  }).catch(() => null);
+
+  if (!res) {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || 'غير مصرح بتصفير عداد الزوار.');
+  }
+
+  if (typeof window !== 'undefined') {
+    safeSessionStorage.removeItem('qaem_total_counted');
+    safeStorage.removeItem('qaem_total_visitors');
+  }
+  return true;
 }
 
 export function useOnlinePresence(adminLoggedIn: boolean, currentAdminUser?: AdminUser | null) {
@@ -49,84 +61,196 @@ export function useOnlinePresence(adminLoggedIn: boolean, currentAdminUser?: Adm
   const [onlineVisitorsCount, setOnlineVisitorsCount] = useState<number>(0);
   const [totalVisitorsCount, setTotalVisitorsCount] = useState<number>(0);
 
-  // 1. Admin Presence Heartbeat & Subscription
+  // 1. Authenticated Admin Presence Heartbeat & Active Admins Polling (auto-stops on 401/logout/unmount)
   useEffect(() => {
-    if (!adminLoggedIn || !currentAdminUser) return;
-    const adminId = currentAdminUser.id;
-    const adminData = {
-      id: adminId,
-      name: currentAdminUser.fullName || currentAdminUser.username || 'مشرف القافلة',
-      role: currentAdminUser.role || 'مشرف إداري',
-      username: currentAdminUser.username || 'admin',
-      lastSeen: Date.now(),
-    };
+    if (!adminLoggedIn || !currentAdminUser) {
+      setActiveAdmins([]);
+      return;
+    }
 
-    setDocument('adminPresences', adminId, adminData).catch(() => {});
+    let disposed = false;
+    let heartbeatTimer: number | null = null;
+    let pollTimer: number | null = null;
+    let heartbeatInFlight = false;
+    let pollInFlight = false;
 
-    const interval = setInterval(() => {
-      setDocument('adminPresences', adminId, { ...adminData, lastSeen: Date.now() }).catch(() => {});
-    }, 20000);
-
-    return () => {
-      clearInterval(interval);
-    };
-  }, [adminLoggedIn, currentAdminUser]);
-
-  useEffect(() => {
-    const unsubscribe = subscribeToCollection<AdminPresence>('adminPresences', (list) => {
-      const now = Date.now();
-      const active = (list || []).filter((item) => item && item.lastSeen && now - item.lastSeen < 60000);
-      setActiveAdmins(active);
-    });
-    return () => unsubscribe();
-  }, []);
-
-  // 2. Visitor Online Heartbeat & Subscription
-  useEffect(() => {
-    const sessionId = getVisitorSessionId();
-    const updateVisitorHeartbeat = () => {
-      setDocument('onlineVisitors', sessionId, { sessionId, lastSeen: Date.now() }).catch(() => {});
-    };
-
-    updateVisitorHeartbeat();
-    const interval = setInterval(updateVisitorHeartbeat, 20000);
-
-    const unsubscribeVisitors = subscribeToCollection<VisitorPresence>('onlineVisitors', (list) => {
-      const now = Date.now();
-      const active = (list || []).filter((item) => item && item.lastSeen && now - item.lastSeen < 50000);
-      setOnlineVisitorsCount(Math.max(0, active.length));
-    });
-
-    // 3. Total Visitors Counter in Firestore (siteStats/global)
-    const countTotalVisitor = async () => {
-      try {
-        const statsDoc = await getDocument<{ totalCount: number }>('siteStats', 'global');
-        let currentTotal = typeof statsDoc?.totalCount === 'number' ? statsDoc.totalCount : 0;
-        const hasCounted = safeSessionStorage.getItem('qaem_total_counted');
-        if (!hasCounted) {
-          currentTotal += 1;
-          await setDocument('siteStats', 'global', { totalCount: currentTotal });
-          safeSessionStorage.setItem('qaem_total_counted', 'true');
-        }
-        setTotalVisitorsCount(currentTotal);
-      } catch {
-        let localTotal = 0;
-        const cached = safeStorage.getItem('qaem_total_visitors');
-        if (cached) localTotal = parseInt(cached, 10) || 0;
-        if (!safeSessionStorage.getItem('qaem_total_counted')) {
-          localTotal += 1;
-          safeStorage.setItem('qaem_total_visitors', String(localTotal));
-          safeSessionStorage.setItem('qaem_total_counted', 'true');
-        }
-        setTotalVisitorsCount(localTotal);
+    const stopAdminTimers = () => {
+      disposed = true;
+      if (heartbeatTimer !== null && typeof window !== 'undefined') {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (pollTimer !== null && typeof window !== 'undefined') {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
       }
     };
 
-    countTotalVisitor();
+    const sendHeartbeat = async () => {
+      if (disposed || heartbeatInFlight || typeof fetch !== 'function') return;
+      heartbeatInFlight = true;
+      try {
+        const headers = await getAdminAuthHeaders();
+        if (!headers.Authorization || disposed) {
+          stopAdminTimers();
+          return;
+        }
+        const res = await fetch(resolveApiUrl('/api/presence/admin/heartbeat'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({}),
+        });
+        if (res.status === 401) {
+          stopAdminTimers();
+          setActiveAdmins([]);
+        }
+      } catch {
+        // non-blocking
+      } finally {
+        heartbeatInFlight = false;
+      }
+    };
+
+    const pollActiveAdmins = async () => {
+      if (disposed || pollInFlight || typeof fetch !== 'function') return;
+      pollInFlight = true;
+      try {
+        const headers = await getAdminAuthHeaders();
+        if (!headers.Authorization || disposed) {
+          stopAdminTimers();
+          return;
+        }
+        const res = await fetch(resolveApiUrl('/api/presence/admin/active'), {
+          method: 'GET',
+          headers,
+        });
+        if (res.status === 401) {
+          stopAdminTimers();
+          setActiveAdmins([]);
+          return;
+        }
+        if (res.ok && !disposed) {
+          const json = (await res.json()) as { activeAdmins?: AdminPresence[] };
+          if (Array.isArray(json.activeAdmins)) {
+            setActiveAdmins(json.activeAdmins);
+          }
+        }
+      } catch {
+        // non-blocking
+      } finally {
+        pollInFlight = false;
+      }
+    };
+
+    void sendHeartbeat();
+    void pollActiveAdmins();
+
+    if (typeof window !== 'undefined') {
+      heartbeatTimer = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        void sendHeartbeat();
+      }, 20000);
+      pollTimer = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        void pollActiveAdmins();
+      }, 25000);
+    }
 
     return () => {
-      clearInterval(interval);
-      unsubscribeVisitors();
+      stopAdminTimers();
+    };
+  }, [adminLoggedIn, currentAdminUser?.id]);
+
+  // 2. Visitor Online Heartbeat & Aggregated Stats Polling (never reads raw visitor collection directly)
+  useEffect(() => {
+    if (typeof fetch !== 'function') return;
+
+    let disposed = false;
+    let inFlight = false;
+    const sessionId = getVisitorSessionId();
+
+    const syncVisitorHeartbeat = async () => {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      try {
+        const hasCounted = Boolean(safeSessionStorage.getItem('qaem_total_counted'));
+        const res = await fetch(resolveApiUrl('/api/presence/visitor/heartbeat'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId,
+            countNewVisit: !hasCounted,
+          }),
+        });
+        if (res.ok && !disposed) {
+          const json = (await res.json()) as {
+            onlineVisitorsCount?: number;
+            totalVisitorsCount?: number;
+          };
+          if (!hasCounted) {
+            safeSessionStorage.setItem('qaem_total_counted', 'true');
+          }
+          if (typeof json.onlineVisitorsCount === 'number') {
+            setOnlineVisitorsCount(Math.max(0, json.onlineVisitorsCount));
+          }
+          if (typeof json.totalVisitorsCount === 'number') {
+            setTotalVisitorsCount(Math.max(0, json.totalVisitorsCount));
+          }
+        }
+      } catch {
+        // fallback silently without polluting visitor UI
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const pollVisitorStats = async () => {
+      if (disposed) return;
+      try {
+        const res = await fetch(resolveApiUrl('/api/presence/visitor/stats'));
+        if (res.ok && !disposed) {
+          const json = (await res.json()) as {
+            onlineVisitorsCount?: number;
+            totalVisitorsCount?: number;
+          };
+          if (typeof json.onlineVisitorsCount === 'number') {
+            setOnlineVisitorsCount(Math.max(0, json.onlineVisitorsCount));
+          }
+          if (typeof json.totalVisitorsCount === 'number') {
+            setTotalVisitorsCount(Math.max(0, json.totalVisitorsCount));
+          }
+        }
+      } catch {
+        // non-blocking
+      }
+    };
+
+    void syncVisitorHeartbeat();
+
+    const heartbeatInterval =
+      typeof window !== 'undefined'
+        ? window.setInterval(() => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            void syncVisitorHeartbeat();
+          }, 25000)
+        : null;
+
+    const statsInterval =
+      typeof window !== 'undefined'
+        ? window.setInterval(() => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            void pollVisitorStats();
+          }, 30000)
+        : null;
+
+    return () => {
+      disposed = true;
+      if (heartbeatInterval !== null && typeof window !== 'undefined') {
+        window.clearInterval(heartbeatInterval);
+      }
+      if (statsInterval !== null && typeof window !== 'undefined') {
+        window.clearInterval(statsInterval);
+      }
     };
   }, []);
 

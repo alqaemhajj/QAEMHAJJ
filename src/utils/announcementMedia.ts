@@ -1,9 +1,8 @@
 import { useState, useEffect } from 'react';
-import { doc, getDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
 import { Announcement, CloudinaryConfig } from '../types';
 import { uploadOptimizedMedia } from '../lib/mediaManager';
 import { fetchWithTimeout } from './safeFetch';
+import { resolveApiUrl } from '../lib/apiClient';
 
 export const FONT_SIZE_OPTIONS: {
   value: NonNullable<Announcement['fontSize']>;
@@ -86,16 +85,6 @@ export function optimizeExternalMediaUrl(url?: string): string {
   return clean;
 }
 
-function base64ToUint8Array(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
 /**
  * Uploads an image or video via the Unified Media Manager (`src/lib/mediaManager.ts`):
  * - Converts images to WebP & resizes to optimal display dimensions
@@ -114,6 +103,11 @@ export async function uploadMediaAsReference(
     seasonName?: string;
     duplicateResolution?: 'reuse_existing' | 'upload_new_seasonal_copy' | 'upload_modified_version';
     replacingAssetUrlOrId?: string;
+  },
+  accessOptions?: {
+    scope?: 'public' | 'private' | 'crm_attachments';
+    pilgrimCredentials?: { nationalId: string; registrationReference: string };
+    registrationNationalId?: string;
   }
 ): Promise<{
   refUrl: string;
@@ -133,6 +127,9 @@ export async function uploadMediaAsReference(
     seasonName: seasonOptions?.seasonName,
     duplicateResolution: seasonOptions?.duplicateResolution,
     replacingAssetUrlOrId: seasonOptions?.replacingAssetUrlOrId,
+    scope: accessOptions?.scope,
+    pilgrimCredentials: accessOptions?.pilgrimCredentials,
+    registrationNationalId: accessOptions?.registrationNationalId,
     cloudinaryConfig,
     onProgress: (pct) => {
       if (onProgress) onProgress(pct);
@@ -198,45 +195,17 @@ export async function resolveMediaReferenceUrl(urlOrRef?: string): Promise<strin
 
   const task = (async () => {
     try {
-      const assetSnap = await getDoc(doc(db, 'settings', 'mediaStore', 'assets', mediaId));
-      if (!assetSnap.exists()) {
-        return '';
-      }
-      const meta = assetSnap.data() as {
-        mimeType?: string;
-        chunkCount?: number;
-      };
-      const chunkCount = Number(meta.chunkCount || 0);
-      if (chunkCount <= 0) return '';
-
-      const chunkIndices = Array.from({ length: chunkCount }, (_, i) => i);
-      const chunkParts: string[] = new Array(chunkCount).fill('');
-
-      const batchSize = 6;
-      for (let i = 0; i < chunkIndices.length; i += batchSize) {
-        const batch = chunkIndices.slice(i, i + batchSize);
-        await Promise.all(
-          batch.map(async (idx) => {
-            const cSnap = await getDoc(doc(db, 'settings', 'mediaStore', 'chunks', `${mediaId}_${idx}`));
-            if (cSnap.exists()) {
-              chunkParts[idx] = String(cSnap.data()?.data || '');
-            }
-          })
-        );
-      }
-
-      const fullBase64 = chunkParts.join('');
-      if (!fullBase64) return '';
-
-      const bytes = base64ToUint8Array(fullBase64);
-      const mimeType = meta.mimeType || (mediaId.startsWith('IMG') ? 'image/jpeg' : 'video/mp4');
-      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mimeType });
-
+      const resp = await fetchWithTimeout(
+        resolveApiUrl(`/api/media/legacy-ref/${encodeURIComponent(mediaId)}`),
+        { timeoutMs: 8000 }
+      );
+      if (!resp.ok) return '';
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0) return '';
       const objUrl = URL.createObjectURL(blob);
       memoryMediaCache.set(mediaId, objUrl);
       return objUrl;
-    } catch (err) {
-      console.warn('Error resolving cloud media reference:', mediaId, err);
+    } catch {
       return '';
     } finally {
       pendingResolutions.delete(mediaId);

@@ -31,8 +31,60 @@ import {
   INITIAL_RELIGIOUS_LESSONS,
   INITIAL_SHARIA_INQUIRIES,
 } from '../data/religiousGuidanceData';
-import { setDocument, removeDocument, subscribeToCollection, recordActivityLog } from './db';
+import { createServerPollingSubscription, SECONDARY_CATALOG_POLL_MS } from './adminApiClient';
+import { resolveApiUrl } from './apiClient';
+import { buildVerifiedAdminHeaders, recordAuditEvent } from './governanceDb';
+import { fetchWithTimeout } from '../utils/safeFetch';
 import { createAndDispatchNotification } from './notifications';
+
+async function fetchReligiousCollection<T>(colName: string): Promise<T[]> {
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) return [];
+  const resp = await fetchWithTimeout(
+    resolveApiUrl(`/api/role-workspace/collections/${encodeURIComponent(colName)}`),
+    { method: 'GET', headers, timeoutMs: 8000 }
+  );
+  if (resp.status === 401) {
+    const err: any = new Error('Unauthorized');
+    err.status = 401;
+    throw err;
+  }
+  if (!resp.ok) return [];
+  const json = await resp.json().catch(() => ({}));
+  return Array.isArray(json?.items) ? (json.items as T[]) : [];
+}
+
+async function saveReligiousDoc(colName: string, id: string, item: any): Promise<void> {
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) return;
+  await fetchWithTimeout(
+    resolveApiUrl(
+      `/api/role-workspace/collections/${encodeURIComponent(colName)}/${encodeURIComponent(id)}`
+    ),
+    { method: 'PUT', headers, timeoutMs: 8000, body: JSON.stringify(item) }
+  );
+}
+
+async function saveReligiousBatch(colName: string, items: any[]): Promise<void> {
+  if (items.length === 0) return;
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) return;
+  await fetchWithTimeout(
+    resolveApiUrl(`/api/role-workspace/collections/${encodeURIComponent(colName)}/batch`),
+    { method: 'POST', headers, timeoutMs: 12000, body: JSON.stringify({ items }) }
+  );
+}
+
+async function deleteReligiousDoc(colName: string, id: string): Promise<void> {
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) return;
+  await fetchWithTimeout(
+    resolveApiUrl(
+      `/api/role-workspace/collections/${encodeURIComponent(colName)}/${encodeURIComponent(id)}`
+    ),
+    { method: 'DELETE', headers, timeoutMs: 8000 }
+  );
+}
 
 const STORAGE_KEYS = {
   guides: 'qaem_rel_guides_v1',
@@ -517,76 +569,108 @@ export function useReligiousGuidanceStoreInit(callbacks: {
     callbacks.onFiqhSections(sortFiqhSections(INITIAL_FIQH_SECTIONS));
   }
 
-  let hasSeededFirestoreSections = false;
-
+  const pollOpts = { intervalMs: SECONDARY_CATALOG_POLL_MS };
   const unsubs = [
-    subscribeToCollection<ReligiousGuide>('religious_guides', (docs) => {
-      if (docs.length > 0) {
+    createServerPollingSubscription<ReligiousGuide[]>(
+      () => fetchReligiousCollection<ReligiousGuide>('religious_guides'),
+      (docs) => {
+        if (docs.length > 0) {
+          const deleted = getDeletedIds();
+          const filtered = docs.filter((d) => !deleted.has(d.id));
+          writeLocal(STORAGE_KEYS.guides, filtered);
+          callbacks.onGuides(filtered);
+        }
+      },
+      pollOpts
+    ),
+    createServerPollingSubscription<AwarenessProgram[]>(
+      () => fetchReligiousCollection<AwarenessProgram>('religious_programs'),
+      (docs) => {
+        if (docs.length > 0) {
+          writeLocal(STORAGE_KEYS.programs, docs);
+          callbacks.onPrograms(docs);
+        }
+      },
+      pollOpts
+    ),
+    createServerPollingSubscription<ReligiousLesson[]>(
+      () => fetchReligiousCollection<ReligiousLesson>('religious_lessons'),
+      (docs) => {
+        if (docs.length > 0) {
+          writeLocal(STORAGE_KEYS.lessons, docs);
+          callbacks.onLessons(docs);
+        }
+      },
+      pollOpts
+    ),
+    createServerPollingSubscription<LessonAttendanceRecord[]>(
+      () => fetchReligiousCollection<LessonAttendanceRecord>('religious_attendance'),
+      (docs) => {
+        writeLocal(STORAGE_KEYS.attendance, docs);
+        callbacks.onAttendance(docs);
+      },
+      pollOpts
+    ),
+    createServerPollingSubscription<AssessmentQuestion[]>(
+      () => fetchReligiousCollection<AssessmentQuestion>('religious_questions'),
+      (docs) => {
+        if (docs.length > 0) {
+          writeLocal(STORAGE_KEYS.questions, docs);
+          callbacks.onQuestions(docs);
+        }
+      },
+      pollOpts
+    ),
+    createServerPollingSubscription<ReligiousAssessment[]>(
+      () => fetchReligiousCollection<ReligiousAssessment>('religious_assessments'),
+      (docs) => {
+        if (docs.length > 0) {
+          writeLocal(STORAGE_KEYS.assessments, docs);
+          callbacks.onAssessments(docs);
+        }
+      },
+      pollOpts
+    ),
+    createServerPollingSubscription<PilgrimEducationalProgress[]>(
+      () => fetchReligiousCollection<PilgrimEducationalProgress>('religious_pilgrim_progress'),
+      (docs) => {
+        writeLocal(STORAGE_KEYS.progress, docs);
+        callbacks.onProgress(docs);
+      },
+      pollOpts
+    ),
+    createServerPollingSubscription<ReligiousReferenceMaterial[]>(
+      () => fetchReligiousCollection<ReligiousReferenceMaterial>('religious_references'),
+      (docs) => {
+        if (docs.length > 0) {
+          writeLocal(STORAGE_KEYS.references, docs);
+          callbacks.onReferences(docs);
+        }
+      },
+      pollOpts
+    ),
+    createServerPollingSubscription<ShariaInquiry[]>(
+      () => fetchReligiousCollection<ShariaInquiry>('religious_inquiries'),
+      (docs) => {
+        if (docs.length > 0) {
+          writeLocal(STORAGE_KEYS.inquiries, docs);
+          callbacks.onInquiries(docs);
+        }
+      },
+      pollOpts
+    ),
+    createServerPollingSubscription<FiqhSection[]>(
+      () => fetchReligiousCollection<FiqhSection>('religious_fiqh_sections'),
+      (docs) => {
         const deleted = getDeletedIds();
-        const filtered = docs.filter((d) => !deleted.has(d.id));
-        writeLocal(STORAGE_KEYS.guides, filtered);
-        callbacks.onGuides(filtered);
-      }
-    }),
-    subscribeToCollection<AwarenessProgram>('religious_programs', (docs) => {
-      if (docs.length > 0) {
-        writeLocal(STORAGE_KEYS.programs, docs);
-        callbacks.onPrograms(docs);
-      }
-    }),
-    subscribeToCollection<ReligiousLesson>('religious_lessons', (docs) => {
-      if (docs.length > 0) {
-        writeLocal(STORAGE_KEYS.lessons, docs);
-        callbacks.onLessons(docs);
-      }
-    }),
-    subscribeToCollection<LessonAttendanceRecord>('religious_attendance', (docs) => {
-      writeLocal(STORAGE_KEYS.attendance, docs);
-      callbacks.onAttendance(docs);
-    }),
-    subscribeToCollection<AssessmentQuestion>('religious_questions', (docs) => {
-      if (docs.length > 0) {
-        writeLocal(STORAGE_KEYS.questions, docs);
-        callbacks.onQuestions(docs);
-      }
-    }),
-    subscribeToCollection<ReligiousAssessment>('religious_assessments', (docs) => {
-      if (docs.length > 0) {
-        writeLocal(STORAGE_KEYS.assessments, docs);
-        callbacks.onAssessments(docs);
-      }
-    }),
-    subscribeToCollection<PilgrimEducationalProgress>('religious_pilgrim_progress', (docs) => {
-      writeLocal(STORAGE_KEYS.progress, docs);
-      callbacks.onProgress(docs);
-    }),
-    subscribeToCollection<ReligiousReferenceMaterial>('religious_references', (docs) => {
-      if (docs.length > 0) {
-        writeLocal(STORAGE_KEYS.references, docs);
-        callbacks.onReferences(docs);
-      }
-    }),
-    subscribeToCollection<ShariaInquiry>('religious_inquiries', (docs) => {
-      if (docs.length > 0) {
-        writeLocal(STORAGE_KEYS.inquiries, docs);
-        callbacks.onInquiries(docs);
-      }
-    }),
-    subscribeToCollection<FiqhSection>('religious_fiqh_sections', (docs) => {
-      const deleted = getDeletedIds();
-      if (docs.length > 0) {
-        const filtered = sortFiqhSections(docs.filter((d) => !deleted.has(d.id)));
-        writeLocal(STORAGE_KEYS.fiqhSections, filtered);
-        callbacks.onFiqhSections?.(filtered);
-      } else if (!hasSeededFirestoreSections && (typeof navigator === 'undefined' || navigator.onLine)) {
-        hasSeededFirestoreSections = true;
-        const seedSections = sortFiqhSections(INITIAL_FIQH_SECTIONS);
-        callbacks.onFiqhSections?.(seedSections);
-        seedSections.forEach((sec) => {
-          setDocument('religious_fiqh_sections', sec.id, sec);
-        });
-      }
-    }),
+        if (docs.length > 0) {
+          const filtered = sortFiqhSections(docs.filter((d) => !deleted.has(d.id)));
+          writeLocal(STORAGE_KEYS.fiqhSections, filtered);
+          callbacks.onFiqhSections?.(filtered);
+        }
+      },
+      pollOpts
+    ),
   ];
 
   return () => {
@@ -624,7 +708,7 @@ export async function saveReligiousItem<T extends { id: string }>(
 
   setList(nextList);
   writeLocal(STORAGE_KEYS[storageKeyKey], nextList);
-  await setDocument(collectionName, item.id, item);
+  await saveReligiousDoc(collectionName, item.id, item);
 }
 
 export async function saveFiqhSectionsBatch(
@@ -638,9 +722,7 @@ export async function saveFiqhSectionsBatch(
   }));
   setSections(normalized);
   writeLocal(STORAGE_KEYS.fiqhSections, normalized);
-  await Promise.all(
-    normalized.map((sec) => setDocument('religious_fiqh_sections', sec.id, sec))
-  );
+  await saveReligiousBatch('religious_fiqh_sections', normalized);
 }
 
 export async function deleteReligiousItem<T extends { id: string }>(
@@ -664,7 +746,7 @@ export async function deleteReligiousItem<T extends { id: string }>(
   const nextList = currentList.filter((x) => x.id !== id);
   setList(nextList);
   writeLocal(STORAGE_KEYS[storageKeyKey], nextList);
-  await removeDocument(collectionName, id);
+  await deleteReligiousDoc(collectionName, id);
 }
 
 /**
@@ -737,9 +819,7 @@ export async function deleteFiqhSectionSafely(params: {
   if (changedQuestions.length > 0) {
     setQuestions(updatedQuestions);
     writeLocal(STORAGE_KEYS.questions, updatedQuestions);
-    await Promise.all(
-      changedQuestions.map((q) => setDocument('religious_questions', q.id, q))
-    );
+    await saveReligiousBatch('religious_questions', changedQuestions);
   }
 
   // 2. Reassign linked programs
@@ -761,9 +841,7 @@ export async function deleteFiqhSectionSafely(params: {
   if (changedPrograms.length > 0) {
     setPrograms(updatedPrograms);
     writeLocal(STORAGE_KEYS.programs, updatedPrograms);
-    await Promise.all(
-      changedPrograms.map((p) => setDocument('religious_programs', p.id, p))
-    );
+    await saveReligiousBatch('religious_programs', changedPrograms);
   }
 
   // 3. Reassign linked lessons
@@ -785,9 +863,7 @@ export async function deleteFiqhSectionSafely(params: {
   if (changedLessons.length > 0) {
     setLessons(updatedLessons);
     writeLocal(STORAGE_KEYS.lessons, updatedLessons);
-    await Promise.all(
-      changedLessons.map((l) => setDocument('religious_lessons', l.id, l))
-    );
+    await saveReligiousBatch('religious_lessons', changedLessons);
   }
 
   // 4. Reassign linked references
@@ -809,9 +885,7 @@ export async function deleteFiqhSectionSafely(params: {
   if (changedRefs.length > 0) {
     setReferences(updatedRefs);
     writeLocal(STORAGE_KEYS.references, updatedRefs);
-    await Promise.all(
-      changedRefs.map((r) => setDocument('religious_references', r.id, r))
-    );
+    await saveReligiousBatch('religious_references', changedRefs);
   }
 
   // 5. Reassign linked inquiries
@@ -833,9 +907,7 @@ export async function deleteFiqhSectionSafely(params: {
   if (changedInquiries.length > 0) {
     setInquiries(updatedInquiries);
     writeLocal(STORAGE_KEYS.inquiries, updatedInquiries);
-    await Promise.all(
-      changedInquiries.map((i) => setDocument('religious_inquiries', i.id, i))
-    );
+    await saveReligiousBatch('religious_inquiries', changedInquiries);
   }
 
   // 6. Migrate pilgrim mastery status if needed so no evaluation record is lost
@@ -875,9 +947,7 @@ export async function deleteFiqhSectionSafely(params: {
   if (changedProgress.length > 0) {
     setStoredProgressList(updatedProgress);
     writeLocal(STORAGE_KEYS.progress, updatedProgress);
-    await Promise.all(
-      changedProgress.map((p) => setDocument('religious_pilgrim_progress', p.id, p))
-    );
+    await saveReligiousBatch('religious_pilgrim_progress', changedProgress);
   }
 
   // 7. Delete the section and re-normalize order of remaining sections
@@ -887,10 +957,8 @@ export async function deleteFiqhSectionSafely(params: {
     .map((s, idx) => ({ ...s, order: idx + 1 }));
   setSections(remaining);
   writeLocal(STORAGE_KEYS.fiqhSections, remaining);
-  await removeDocument('religious_fiqh_sections', sectionToDelete.id);
-  await Promise.all(
-    remaining.map((sec) => setDocument('religious_fiqh_sections', sec.id, sec))
-  );
+  await deleteReligiousDoc('religious_fiqh_sections', sectionToDelete.id);
+  await saveReligiousBatch('religious_fiqh_sections', remaining);
 }
 
 /**
@@ -917,9 +985,7 @@ export async function restoreDefaultFiqhSections(
 
   setSections(merged);
   writeLocal(STORAGE_KEYS.fiqhSections, merged);
-  await Promise.all(
-    merged.map((sec) => setDocument('religious_fiqh_sections', sec.id, sec))
-  );
+  await saveReligiousBatch('religious_fiqh_sections', merged);
 }
 
 /**
@@ -968,7 +1034,7 @@ export async function dispatchReligiousAwarenessNotification(params: {
 
   await createAndDispatchNotification(notificationItem, params.activePilgrims);
 
-  await recordActivityLog({
+  await recordAuditEvent({
     adminName: params.senderName,
     userRole: 'الإشراف الديني',
     category: 'الباقات والإعلانات',
@@ -1101,9 +1167,7 @@ export async function assignPilgrimsToGuideBatch(params: {
   const nextProgressList = Array.from(progressById.values());
   setStoredProgressList(nextProgressList);
   writeLocal(STORAGE_KEYS.progress, nextProgressList);
-  await Promise.all(
-    changedProgress.map((pr) => setDocument('religious_pilgrim_progress', pr.id, pr))
-  );
+  await saveReligiousBatch('religious_pilgrim_progress', changedProgress);
 
   // Build updated progress lookup to sync guide counts and assignedPilgrimIds
   const nextMap: Record<string, PilgrimEducationalProgress> = { ...pilgrimProgressMap };
@@ -1131,9 +1195,7 @@ export async function assignPilgrimsToGuideBatch(params: {
 
   setGuides(nextGuides);
   writeLocal(STORAGE_KEYS.guides, nextGuides);
-  await Promise.all(
-    nextGuides.map((g) => setDocument('religious_guides', g.id, g))
-  );
+  await saveReligiousBatch('religious_guides', nextGuides);
 
   return { assignedCount, transferredCount };
 }
@@ -1205,7 +1267,7 @@ export async function unassignPilgrimFromGuide(params: {
   const nextProgressList = Array.from(progressById.values());
   setStoredProgressList(nextProgressList);
   writeLocal(STORAGE_KEYS.progress, nextProgressList);
-  await setDocument('religious_pilgrim_progress', updatedPr.id, updatedPr);
+  await saveReligiousDoc('religious_pilgrim_progress', updatedPr.id, updatedPr);
 
   const nextMap: Record<string, PilgrimEducationalProgress> = {
     ...pilgrimProgressMap,
@@ -1232,9 +1294,7 @@ export async function unassignPilgrimFromGuide(params: {
 
   setGuides(nextGuides);
   writeLocal(STORAGE_KEYS.guides, nextGuides);
-  await Promise.all(
-    nextGuides.map((g) => setDocument('religious_guides', g.id, g))
-  );
+  await saveReligiousBatch('religious_guides', nextGuides);
 }
 
 /**
@@ -1307,7 +1367,7 @@ export async function savePilgrimGuideFollowUp(params: {
   const nextProgressList = Array.from(progressById.values());
   setStoredProgressList(nextProgressList);
   writeLocal(STORAGE_KEYS.progress, nextProgressList);
-  await setDocument('religious_pilgrim_progress', updatedPr.id, updatedPr);
+  await saveReligiousDoc('religious_pilgrim_progress', updatedPr.id, updatedPr);
 }
 
 // ============================================================================
@@ -1983,9 +2043,7 @@ export async function applyMutawwifDistributionMap(params: {
   const nextProgressList = Array.from(progressById.values());
   setStoredProgressList(nextProgressList);
   writeLocal(STORAGE_KEYS.progress, nextProgressList);
-  await Promise.all(
-    changedProgress.map((pr) => setDocument('religious_pilgrim_progress', pr.id, pr))
-  );
+  await saveReligiousBatch('religious_pilgrim_progress', changedProgress);
 
   // Sync assignedMutawwifPilgrimIds on all guides
   const nextMap: Record<string, PilgrimEducationalProgress> = { ...pilgrimProgressMap };
@@ -2012,7 +2070,7 @@ export async function applyMutawwifDistributionMap(params: {
 
   setGuides(nextGuides);
   writeLocal(STORAGE_KEYS.guides, nextGuides);
-  await Promise.all(nextGuides.map((g) => setDocument('religious_guides', g.id, g)));
+  await saveReligiousBatch('religious_guides', nextGuides);
 
   return { updatedCount, unassignedCount };
 }

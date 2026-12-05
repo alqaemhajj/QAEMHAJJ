@@ -109,6 +109,15 @@ export interface CrmTransferRecord {
   transferredAt: string;
 }
 
+export interface CrmEditRecord {
+  id: string;
+  editedBy: string;
+  editedAt: string;
+  field: string;
+  previousValue: string;
+  newValue: string;
+}
+
 export interface CrmTicket {
   id: string;
   ticketNumber: string; // e.g. SRV-1448-1001
@@ -130,6 +139,7 @@ export interface CrmTicket {
   attachments: CrmTicketAttachment[];
   messages: CrmTicketMessage[];
   transferHistory: CrmTransferRecord[];
+  editHistory?: CrmEditRecord[];
   // SLA snapshot (explicitly null/false unless configured & approved by admin)
   slaResponseTargetHours?: number | null;
   slaResolutionTargetHours?: number | null;
@@ -138,11 +148,14 @@ export interface CrmTicket {
   firstResponseAt?: string;
   resolvedAt?: string;
   closedAt?: string;
+  reopenedAt?: string;
+  reopenCount?: number;
   // Pilgrim Satisfaction Rating
   serviceRating?: number; // 1..5
   serviceRatingComment?: string;
   ratedAt?: string;
-  // Audit
+  // Audit & optimistic concurrency version
+  version?: number;
   createdByType: 'pilgrim' | 'staff';
   createdByName: string;
   createdAt: string;

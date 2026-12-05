@@ -1,83 +1,19 @@
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  onSnapshot,
-  orderBy,
-  query,
-  writeBatch,
-  setDoc,
-} from 'firebase/firestore';
-import { auth, db } from './firebase';
 import { INITIAL_MANASIK_STAGES } from '../data/manasikSeedData';
 import { ManasikRitualItem, ManasikStage, PilgrimManasikProgress } from '../types';
-import { OperationType, recordActivityLog } from './db';
 import { safeStorage } from '../utils/safeStorage';
+import { fetchWithTimeout } from '../utils/safeFetch';
+import {
+  createServerPollingSubscription,
+  SECONDARY_CATALOG_POLL_MS,
+} from './adminApiClient';
+import { resolveApiUrl } from './apiClient';
+import { buildVerifiedAdminHeaders, recordAuditEvent } from './governanceDb';
 
 export const MANASIK_COLLECTION = 'manasik_stages';
 export const PILGRIM_PROGRESS_COLLECTION = 'pilgrim_manasik_progress';
 export const MANASIK_STAGES_CACHE_KEY = 'qaem_manasik_stages_cache_v1';
 export const MANASIK_PROGRESS_STORAGE_KEY = 'qaem_manasik_completed_ids_v1';
 const MANASIK_SEED_GUARD_KEY = 'qaem_manasik_seeded_once_v1';
-
-interface ManasikFirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: { providerId?: string | null; email?: string | null }[];
-  };
-}
-
-function handleManasikFirestoreError(
-  error: unknown,
-  operationType: OperationType,
-  path: string | null
-): void {
-  const rawMsg = error instanceof Error ? error.message : String(error);
-  const lower = rawMsg.toLowerCase();
-  if (
-    lower.includes('the client is offline') ||
-    lower.includes('could not reach cloud firestore') ||
-    lower.includes('unavailable') ||
-    lower.includes('network') ||
-    lower.includes('quota') ||
-    lower.includes('resource-exhausted') ||
-    lower.includes('resource_exhausted')
-  ) {
-    console.warn(`Manasik Firestore offline/quota fallback (${operationType} on ${path})`);
-    return;
-  }
-
-  const errInfo: ManasikFirestoreErrorInfo = {
-    error: rawMsg,
-    operationType,
-    path,
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((p) => ({
-          providerId: p.providerId,
-          email: p.email,
-        })) || [],
-    },
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  if (lower.includes('permission') || lower.includes('insufficient')) {
-    throw new Error(JSON.stringify(errInfo));
-  }
-}
 
 function stripUndefinedDeep<T>(value: T): T {
   if (Array.isArray(value)) {
@@ -160,73 +96,24 @@ export function writeCachedManasikStages(stages: ManasikStage[]): void {
 
 let manasikSeedPromise: Promise<ManasikStage[]> | null = null;
 
-/**
- * Seeds the 6 default Manasik stages + 24 rituals into Firestore ONLY on very first run
- * (before `settings/manasikMeta.isSeeded` is marked true), never overwriting admin edits or deletions.
- */
 export async function ensureManasikSeededOnce(): Promise<ManasikStage[]> {
   if (manasikSeedPromise) return manasikSeedPromise;
 
   manasikSeedPromise = (async () => {
     try {
-      const [snap, metaSnap] = await Promise.all([
-        getDocs(collection(db, MANASIK_COLLECTION)),
-        getDoc(doc(db, 'settings', 'manasikMeta')).catch(() => null),
-      ]);
-
-      if (!snap.empty) {
-        const existing = snap.docs
-          .map((d) => normalizeManasikStage(d.data(), d.id))
-          .sort((a, b) => a.order - b.order);
-        safeStorage.setItem(MANASIK_SEED_GUARD_KEY, '1');
-        if (metaSnap && !metaSnap.exists()) {
-          setDoc(
-            doc(db, 'settings', 'manasikMeta'),
-            { isSeeded: true, seededAt: new Date().toISOString() },
-            { merge: true }
-          ).catch(() => {});
-        }
-        writeCachedManasikStages(existing);
-        return existing;
-      }
-
-      const alreadySeededRemote = Boolean(metaSnap && metaSnap.exists() && metaSnap.data()?.isSeeded);
-      const alreadySeededLocal = safeStorage.getItem(MANASIK_SEED_GUARD_KEY) === '1';
-
-      // If already seeded in the past and admin intentionally deleted all stages, keep empty
-      if (alreadySeededRemote || alreadySeededLocal) {
-        writeCachedManasikStages([]);
-        return [];
-      }
-
-      const nowIso = new Date().toISOString();
-      const batch = writeBatch(db);
-      const seeded = INITIAL_MANASIK_STAGES.map((stage) => {
-        const cleanStage = stripUndefinedDeep(
-          normalizeManasikStage(
-            {
-              ...stage,
-              updatedAt: nowIso,
-              updatedBy: 'النظام (تعبئة أولية)',
-            },
-            stage.id
-          )
-        );
-        batch.set(doc(db, MANASIK_COLLECTION, cleanStage.id), cleanStage);
-        return cleanStage;
+      const resp = await fetchWithTimeout(resolveApiUrl('/api/content/manasik'), {
+        method: 'GET',
+        timeoutMs: 8000,
       });
-      batch.set(
-        doc(db, 'settings', 'manasikMeta'),
-        { isSeeded: true, seededAt: nowIso },
-        { merge: true }
-      );
-
-      await batch.commit();
+      if (!resp.ok) return readCachedManasikStages();
+      const json = await resp.json().catch(() => ({}));
+      const list = Array.isArray(json?.stages)
+        ? json.stages.map((d: any) => normalizeManasikStage(d, d?.id)).sort((a: ManasikStage, b: ManasikStage) => a.order - b.order)
+        : [];
       safeStorage.setItem(MANASIK_SEED_GUARD_KEY, '1');
-      writeCachedManasikStages(seeded);
-      return seeded;
-    } catch (error) {
-      handleManasikFirestoreError(error, OperationType.LIST, MANASIK_COLLECTION);
+      writeCachedManasikStages(list);
+      return list;
+    } catch {
       return readCachedManasikStages();
     } finally {
       manasikSeedPromise = null;
@@ -236,52 +123,29 @@ export async function ensureManasikSeededOnce(): Promise<ManasikStage[]> {
   return manasikSeedPromise;
 }
 
-/**
- * Real-time subscription to `manasik_stages` with offline localStorage cache fallback.
- */
 export function subscribeToManasikStages(
   onStages: (stages: ManasikStage[]) => void
 ): () => void {
   onStages(readCachedManasikStages());
 
-  let seedFinished = false;
-  ensureManasikSeededOnce()
-    .then((seeded) => {
-      seedFinished = true;
-      if (seeded.length === 0) {
-        onStages([]);
-      }
-    })
-    .catch(() => {
-      seedFinished = true;
-    });
-
-  const q = query(collection(db, MANASIK_COLLECTION), orderBy('order', 'asc'));
-  const unsub = onSnapshot(
-    q,
-    (snapshot) => {
-      if (snapshot.empty) {
-        const isGuarded = safeStorage.getItem(MANASIK_SEED_GUARD_KEY) === '1';
-        if (seedFinished || isGuarded) {
-          writeCachedManasikStages([]);
-          onStages([]);
-        }
-        return;
-      }
-      const list = snapshot.docs
-        .map((d) => normalizeManasikStage(d.data(), d.id))
-        .sort((a, b) => a.order - b.order);
+  return createServerPollingSubscription(
+    async () => {
+      const resp = await fetchWithTimeout(resolveApiUrl('/api/content/manasik'), {
+        method: 'GET',
+        timeoutMs: 8000,
+      });
+      if (!resp.ok) return readCachedManasikStages();
+      const json = await resp.json().catch(() => ({}));
+      const list = Array.isArray(json?.stages)
+        ? json.stages.map((d: any) => normalizeManasikStage(d, d?.id)).sort((a: ManasikStage, b: ManasikStage) => a.order - b.order)
+        : [];
       safeStorage.setItem(MANASIK_SEED_GUARD_KEY, '1');
       writeCachedManasikStages(list);
-      onStages(list);
+      return list;
     },
-    (error) => {
-      handleManasikFirestoreError(error, OperationType.GET, MANASIK_COLLECTION);
-      onStages(readCachedManasikStages());
-    }
+    onStages,
+    { intervalMs: SECONDARY_CATALOG_POLL_MS }
   );
-
-  return unsub;
 }
 
 export async function saveManasikStage(
@@ -300,31 +164,39 @@ export async function saveManasikStage(
     )
   );
 
-  const path = `${MANASIK_COLLECTION}/${normalized.id}`;
-  try {
-    await setDoc(doc(db, MANASIK_COLLECTION, normalized.id), normalized, { merge: true });
-    const cached = readCachedManasikStages();
-    const exists = cached.some((s) => s.id === normalized.id);
-    const nextCache = (exists
-      ? cached.map((s) => (s.id === normalized.id ? normalized : s))
-      : [...cached, normalized]
-    ).sort((a, b) => a.order - b.order);
-    writeCachedManasikStages(nextCache);
-
-    if (actorName) {
-      recordActivityLog({
-        adminName: actorName,
-        category: 'المشرفين والإعدادات',
-        action: exists ? 'تحديث مرحلة أو مناسك في دليل الحاج' : 'إضافة مرحلة جديدة لدليل المناسك',
-        target: normalized.title,
-        details: `عدد المناسك: ${normalized.rituals.length} | الحالة: ${normalized.isEnabled ? 'مفعّل' : 'مخفي'}`,
-      }).catch(() => {});
-    }
-    return normalized;
-  } catch (error) {
-    handleManasikFirestoreError(error, OperationType.WRITE, path);
-    throw error;
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لتعديل مراحل دليل المناسك.');
   }
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/content/manasik/stage'), {
+    method: 'POST',
+    headers,
+    timeoutMs: 10000,
+    body: JSON.stringify(normalized),
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.error || 'تعذر حفظ مرحلة المناسك عبر الخادم.');
+  }
+  const saved = normalizeManasikStage(json?.stage || normalized, normalized.id);
+  const cached = readCachedManasikStages();
+  const exists = cached.some((s) => s.id === saved.id);
+  const nextCache = (exists
+    ? cached.map((s) => (s.id === saved.id ? saved : s))
+    : [...cached, saved]
+  ).sort((a, b) => a.order - b.order);
+  writeCachedManasikStages(nextCache);
+
+  if (actorName) {
+    recordAuditEvent({
+      adminName: actorName,
+      category: 'المشرفين والإعدادات',
+      action: exists ? 'تحديث مرحلة أو مناسك في دليل الحاج' : 'إضافة مرحلة جديدة لدليل المناسك',
+      target: saved.title,
+      details: `عدد المناسك: ${saved.rituals.length} | الحالة: ${saved.isEnabled ? 'مفعّل' : 'مخفي'}`,
+    }).catch(() => {});
+  }
+  return saved;
 }
 
 export async function saveAllManasikStagesBatch(
@@ -346,18 +218,25 @@ export async function saveAllManasikStagesBatch(
     )
   );
 
-  try {
-    const batch = writeBatch(db);
-    for (const st of normalizedList) {
-      batch.set(doc(db, MANASIK_COLLECTION, st.id), st, { merge: true });
-    }
-    await batch.commit();
-    writeCachedManasikStages(normalizedList);
-    return normalizedList;
-  } catch (error) {
-    handleManasikFirestoreError(error, OperationType.WRITE, MANASIK_COLLECTION);
-    throw error;
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لترتيب مراحل المناسك.');
   }
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/content/manasik/batch'), {
+    method: 'POST',
+    headers,
+    timeoutMs: 12000,
+    body: JSON.stringify({ stages: normalizedList }),
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.error || 'تعذر حفظ ترتيب مراحل المناسك عبر الخادم.');
+  }
+  const savedList = Array.isArray(json?.stages)
+    ? json.stages.map((d: any) => normalizeManasikStage(d, d?.id))
+    : normalizedList;
+  writeCachedManasikStages(savedList);
+  return savedList;
 }
 
 export async function deleteManasikStage(
@@ -365,72 +244,67 @@ export async function deleteManasikStage(
   stageTitle?: string,
   actorName?: string
 ): Promise<void> {
-  const path = `${MANASIK_COLLECTION}/${stageId}`;
-  try {
-    await deleteDoc(doc(db, MANASIK_COLLECTION, stageId));
-    const nextCache = readCachedManasikStages().filter((s) => s.id !== stageId);
-    writeCachedManasikStages(nextCache);
-
-    if (actorName) {
-      recordActivityLog({
-        adminName: actorName,
-        category: 'المشرفين والإعدادات',
-        action: 'حذف مرحلة من دليل المناسك',
-        target: stageTitle || stageId,
-      }).catch(() => {});
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لحذف مرحلة المناسك.');
+  }
+  const resp = await fetchWithTimeout(
+    resolveApiUrl(`/api/content/manasik/stage/${encodeURIComponent(stageId)}`),
+    {
+      method: 'DELETE',
+      headers,
+      timeoutMs: 8000,
     }
-  } catch (error) {
-    handleManasikFirestoreError(error, OperationType.DELETE, path);
-    throw error;
+  );
+  if (!resp.ok) {
+    const json = await resp.json().catch(() => ({}));
+    throw new Error(json?.error || 'تعذر حذف مرحلة المناسك عبر الخادم.');
+  }
+  const nextCache = readCachedManasikStages().filter((s) => s.id !== stageId);
+  writeCachedManasikStages(nextCache);
+
+  if (actorName) {
+    recordAuditEvent({
+      adminName: actorName,
+      category: 'المشرفين والإعدادات',
+      action: 'حذف مرحلة من دليل المناسك',
+      target: stageTitle || stageId,
+    }).catch(() => {});
   }
 }
 
 export async function restoreDefaultManasikStages(actorName?: string): Promise<ManasikStage[]> {
-  const nowIso = new Date().toISOString();
-  try {
-    const existingSnap = await getDocs(collection(db, MANASIK_COLLECTION));
-    const batch = writeBatch(db);
-    const defaultIds = new Set(INITIAL_MANASIK_STAGES.map((s) => s.id));
-
-    existingSnap.docs.forEach((d) => {
-      if (!defaultIds.has(d.id)) {
-        batch.delete(d.ref);
-      }
-    });
-
-    const restored = INITIAL_MANASIK_STAGES.map((st) => {
-      const clean = stripUndefinedDeep(
-        normalizeManasikStage(
-          {
-            ...st,
-            updatedAt: nowIso,
-            updatedBy: actorName || 'الإشراف الديني',
-          },
-          st.id
-        )
-      );
-      batch.set(doc(db, MANASIK_COLLECTION, clean.id), clean);
-      return clean;
-    });
-    batch.set(
-      doc(db, 'settings', 'manasikMeta'),
-      { isSeeded: true, seededAt: nowIso },
-      { merge: true }
-    );
-
-    await batch.commit();
-    safeStorage.setItem(MANASIK_SEED_GUARD_KEY, '1');
-    writeCachedManasikStages(restored);
-    return restored;
-  } catch (error) {
-    handleManasikFirestoreError(error, OperationType.WRITE, MANASIK_COLLECTION);
-    throw error;
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لاستعادة المراحل الافتراضية.');
   }
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/content/manasik/restore'), {
+    method: 'POST',
+    headers,
+    timeoutMs: 12000,
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.error || 'تعذر استعادة المراحل الافتراضية عبر الخادم.');
+  }
+  const restored = Array.isArray(json?.stages)
+    ? json.stages.map((d: any) => normalizeManasikStage(d, d?.id))
+    : INITIAL_MANASIK_STAGES;
+  safeStorage.setItem(MANASIK_SEED_GUARD_KEY, '1');
+  writeCachedManasikStages(restored);
+  if (actorName) {
+    recordAuditEvent({
+      adminName: actorName,
+      category: 'المشرفين والإعدادات',
+      action: 'استعادة مراحل دليل المناسك الافتراضية',
+      target: 'دليل المناسك',
+    }).catch(() => {});
+  }
+  return restored;
 }
 
 // ============================================================================
-// Cloud-Synced Per-Pilgrim Progress (`pilgrim_manasik_progress/{pilgrimKey}`)
-// Tied strictly to each pilgrim's unique National ID / Pilgrim ID
+// Cloud-Synced Per-Pilgrim Progress via Authenticated Express API
 // ============================================================================
 
 export function getPilgrimProgressDocId(nationalId?: string, pilgrimId?: string): string {
@@ -460,8 +334,20 @@ export function writeCachedPilgrimProgress(docId: string, ids: string[]): void {
   safeStorage.setJSON(getPilgrimLocalCacheKey(docId), unique);
 }
 
+async function buildManasikProgressHeaders(params: {
+  nationalId?: string;
+  registrationReference?: string;
+}): Promise<Record<string, string>> {
+  const headers = await buildVerifiedAdminHeaders();
+  if (params.nationalId && params.registrationReference) {
+    headers['X-Pilgrim-National-Id'] = params.nationalId.trim();
+    headers['X-Pilgrim-Reference'] = params.registrationReference.trim();
+  }
+  return headers;
+}
+
 export function subscribeToPilgrimManasikProgress(
-  params: { nationalId: string; pilgrimId?: string },
+  params: { nationalId: string; pilgrimId?: string; registrationReference?: string },
   onChange: (completedIds: string[], syncedFromCloud: boolean) => void
 ): () => void {
   const docId = getPilgrimProgressDocId(params.nationalId, params.pilgrimId);
@@ -472,42 +358,40 @@ export function subscribeToPilgrimManasikProgress(
 
   onChange(readCachedPilgrimProgress(docId), false);
 
-  const docRef = doc(db, PILGRIM_PROGRESS_COLLECTION, docId);
-  const unsub = onSnapshot(
-    docRef,
-    (snapshot) => {
-      if (!snapshot.exists()) {
-        const local = readCachedPilgrimProgress(docId);
-        onChange(local, true);
-        return;
+  return createServerPollingSubscription(
+    async () => {
+      const headers = await buildManasikProgressHeaders(params);
+      if (!headers.Authorization && !headers['X-Pilgrim-Reference']) {
+        return { ids: readCachedPilgrimProgress(docId), synced: false };
       }
-      const data = snapshot.data() as Partial<PilgrimManasikProgress>;
+      const resp = await fetchWithTimeout(
+        resolveApiUrl(`/api/content/manasik/progress/${encodeURIComponent(docId)}`),
+        { method: 'GET', headers, timeoutMs: 8000 }
+      );
+      if (!resp.ok) {
+        return { ids: readCachedPilgrimProgress(docId), synced: false };
+      }
+      const json = await resp.json().catch(() => ({}));
+      const data = (json?.progress || {}) as Partial<PilgrimManasikProgress>;
       const list = Array.isArray(data.completedRitualIds)
         ? Array.from(
             new Set(
               data.completedRitualIds.filter((id) => typeof id === 'string' && id.trim().length > 0)
             )
           )
-        : [];
+        : readCachedPilgrimProgress(docId);
       writeCachedPilgrimProgress(docId, list);
-      onChange(list, true);
+      return { ids: list, synced: true };
     },
-    (error) => {
-      handleManasikFirestoreError(
-        error,
-        OperationType.GET,
-        `${PILGRIM_PROGRESS_COLLECTION}/${docId}`
-      );
-      onChange(readCachedPilgrimProgress(docId), false);
-    }
+    (res) => onChange(res.ids, res.synced),
+    { intervalMs: SECONDARY_CATALOG_POLL_MS }
   );
-
-  return unsub;
 }
 
 export async function savePilgrimManasikProgress(params: {
   nationalId: string;
   pilgrimId?: string;
+  registrationReference?: string;
   completedRitualIds: string[];
 }): Promise<void> {
   const docId = getPilgrimProgressDocId(params.nationalId, params.pilgrimId);
@@ -523,65 +407,49 @@ export async function savePilgrimManasikProgress(params: {
 
   writeCachedPilgrimProgress(docId, uniqueIds);
 
-  const payload = stripUndefinedDeep<PilgrimManasikProgress>({
+  const payload = stripUndefinedDeep<PilgrimManasikProgress & { registrationReference?: string }>({
     id: docId,
     pilgrimId: String(params.pilgrimId || docId).slice(0, 128),
     nationalId: String(params.nationalId || docId).trim().slice(0, 30),
+    registrationReference: params.registrationReference,
     completedRitualIds: uniqueIds,
     updatedAt: new Date().toISOString(),
   });
 
-  const path = `${PILGRIM_PROGRESS_COLLECTION}/${docId}`;
   try {
-    await setDoc(doc(db, PILGRIM_PROGRESS_COLLECTION, docId), payload, { merge: true });
-  } catch (error) {
-    handleManasikFirestoreError(error, OperationType.WRITE, path);
+    const headers = await buildManasikProgressHeaders(params);
+    if (!headers.Authorization && !headers['X-Pilgrim-Reference']) return;
+    await fetchWithTimeout(resolveApiUrl('/api/content/manasik/progress'), {
+      method: 'PUT',
+      headers,
+      timeoutMs: 8000,
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Offline fallback saved cleanly in local cache
   }
 }
 
-/**
- * Removes deleted ritual IDs from all pilgrim cloud progress records whenever
- * the Religious Guidance Admin deletes a ritual or a whole stage.
- */
 export async function pruneDeletedRitualIdsFromAllPilgrims(
   validRitualIds: Set<string>
 ): Promise<number> {
   try {
-    const snap = await getDocs(collection(db, PILGRIM_PROGRESS_COLLECTION));
-    if (snap.empty) return 0;
-
-    const batch = writeBatch(db);
-    let updatedCount = 0;
-    const nowIso = new Date().toISOString();
-
-    snap.docs.forEach((docSnap) => {
-      const data = docSnap.data() as Partial<PilgrimManasikProgress>;
-      const existing = Array.isArray(data.completedRitualIds) ? data.completedRitualIds : [];
-      const cleaned = existing.filter((id) => validRitualIds.has(id));
-      if (cleaned.length !== existing.length) {
-        batch.set(
-          docSnap.ref,
-          {
-            completedRitualIds: cleaned,
-            updatedAt: nowIso,
-          },
-          { merge: true }
-        );
-        updatedCount++;
-      }
+    const headers = await buildVerifiedAdminHeaders();
+    if (!headers.Authorization) return 0;
+    const resp = await fetchWithTimeout(resolveApiUrl('/api/content/manasik/prune-progress'), {
+      method: 'POST',
+      headers,
+      timeoutMs: 12000,
+      body: JSON.stringify({ validRitualIds: Array.from(validRitualIds) }),
     });
-
-    if (updatedCount > 0) {
-      await batch.commit();
-    }
-    return updatedCount;
-  } catch (error) {
-    handleManasikFirestoreError(error, OperationType.WRITE, PILGRIM_PROGRESS_COLLECTION);
+    if (!resp.ok) return 0;
+    const json = await resp.json().catch(() => ({}));
+    return Number(json?.updatedCount || 0);
+  } catch {
     return 0;
   }
 }
 
-// Legacy browser helpers kept only as clean fallback utilities
 export function loadCompletedRitualIds(): string[] {
   const parsed = safeStorage.getJSON<unknown>(MANASIK_PROGRESS_STORAGE_KEY, []);
   if (!Array.isArray(parsed)) return [];

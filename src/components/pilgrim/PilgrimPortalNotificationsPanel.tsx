@@ -15,16 +15,16 @@ import type {
 import { NOTIFICATION_EVENT_LABELS } from '../../types/pilgrimPortalExperience';
 import { inferEventTypeFromText } from '../../utils/pilgrimPortalEngine';
 import {
-  markNotificationAsRead,
   requestBrowserPushPermission,
   triggerBrowserNotification,
 } from '../../lib/notifications';
-import { updateDocument } from '../../lib/db';
+import { resolveApiUrl } from '../../lib/apiClient';
 
 interface PilgrimPortalNotificationsPanelProps {
   pilgrim: Pilgrim;
   notifications: PilgrimNotification[];
   updatesFeed: PilgrimUpdateFeedItem[];
+  onNotificationsRead?: (inboxIds: string[], readAt: string) => void;
 }
 
 function formatArabicDateTime(iso: string): string {
@@ -45,7 +45,7 @@ function formatArabicDateTime(iso: string): string {
 
 export const PilgrimPortalNotificationsPanel: React.FC<
   PilgrimPortalNotificationsPanelProps
-> = ({ pilgrim, notifications, updatesFeed }) => {
+> = ({ pilgrim, notifications, updatesFeed, onNotificationsRead }) => {
   const [filterMode, setFilterMode] = useState<'all' | 'unread'>('all');
   const [markingAll, setMarkingAll] = useState(false);
   const [pushEnabled, setPushEnabled] = useState<boolean>(
@@ -63,19 +63,56 @@ export const PilgrimPortalNotificationsPanel: React.FC<
     return notifications;
   }, [notifications, filterMode]);
 
+  const markSingleReadViaApi = async (notif: PilgrimNotification) => {
+    if (!pilgrim.nationalId || !pilgrim.registrationReference) return;
+    try {
+      const resp = await fetch(resolveApiUrl('/api/pilgrim/portal/notifications/read'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Pilgrim-National-Id': pilgrim.nationalId.trim(),
+          'X-Pilgrim-Reference': pilgrim.registrationReference.trim(),
+        },
+        body: JSON.stringify({ inboxId: notif.id }),
+      });
+      if (resp.ok) {
+        const json = (await resp.json().catch(() => ({}))) as { readAt?: string };
+        onNotificationsRead?.([notif.id], json.readAt || new Date().toISOString());
+      }
+    } catch {
+      // Non-blocking UI feedback
+    }
+  };
+
   const handleMarkSingleRead = async (notif: PilgrimNotification) => {
     if (notif.isRead) return;
-    await markNotificationAsRead(notif.id, notif.notificationId);
+    await markSingleReadViaApi(notif);
   };
 
   const handleMarkAllRead = async () => {
     const unread = notifications.filter((n) => !n.isRead);
     if (unread.length === 0 || markingAll) return;
+    if (!pilgrim.nationalId || !pilgrim.registrationReference) return;
     setMarkingAll(true);
     try {
-      for (const n of unread) {
-        await markNotificationAsRead(n.id, n.notificationId);
+      const resp = await fetch(resolveApiUrl('/api/pilgrim/portal/notifications/read-all'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Pilgrim-National-Id': pilgrim.nationalId.trim(),
+          'X-Pilgrim-Reference': pilgrim.registrationReference.trim(),
+        },
+        body: JSON.stringify({}),
+      });
+      if (resp.ok) {
+        const json = (await resp.json().catch(() => ({}))) as { readAt?: string };
+        onNotificationsRead?.(
+          unread.map((u) => u.id),
+          json.readAt || new Date().toISOString()
+        );
       }
+    } catch {
+      // Non-blocking
     } finally {
       setMarkingAll(false);
     }
@@ -86,9 +123,17 @@ export const PilgrimPortalNotificationsPanel: React.FC<
     if (permission === 'granted') {
       setPushEnabled(true);
       setPushFeedback('تم تفعيل إشعارات المتصفح لهذا الجهاز بنجاح.');
-      updateDocument('pilgrims', pilgrim.id, {
-        pushNotificationsEnabled: true,
-      }).catch(() => {});
+      if (pilgrim.nationalId && pilgrim.registrationReference) {
+        fetch(resolveApiUrl('/api/pilgrim/portal/self-update'), {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Pilgrim-National-Id': pilgrim.nationalId.trim(),
+            'X-Pilgrim-Reference': pilgrim.registrationReference.trim(),
+          },
+          body: JSON.stringify({ patch: { pushNotificationsEnabled: true } }),
+        }).catch(() => {});
+      }
       triggerBrowserNotification(
         'رحلتي مع قافلة القائم',
         'ستصلك تنبيهات فورية عند تحديث الحجز أو الرحلة أو السكن أو مواعيد التجمع.'

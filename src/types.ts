@@ -143,7 +143,6 @@ export interface PaymentRecord {
   referenceNumber?: string; // رقم العملية / الحوالة
   notes?: string;
   confirmedBy?: string; // اسم المحاسب أو المشرف
-  receiptImage?: string; // رابط خارجي (External / Cloudinary URL) لصورة الإيصال
   receiptId?: string; // unique identifier
 }
 

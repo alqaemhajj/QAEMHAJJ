@@ -18,6 +18,14 @@ import {
   verifyOpaquePilgrimQrPayload,
   verifyPilgrimRecordAccess,
 } from '../../utils/pilgrimPortalEngine';
+import {
+  buildConfirmationCardPdfFileName,
+  CONFIRMATION_CARD_PORTRAIT_SPEC,
+  evaluatePilgrimConfirmationCardEligibility,
+  resolvePilgrimConfirmationCardData,
+  verifyConfirmationCardQueryParams,
+} from '../../utils/pilgrimConfirmationCard';
+import { jsPDF } from 'jspdf';
 
 function makePilgrim(overrides: Partial<Pilgrim> = {}): Pilgrim {
   return {
@@ -269,6 +277,107 @@ test('Latest updates feed strictly isolates pilgrim notifications and hides inte
   assert.equal(feed.length, 2);
   assert.equal(feed.some((i) => i.title.includes('بحاج آخر')), false);
   assert.equal(feed.some((i) => i.title.includes('ملاحظة إدارية')), false);
+});
+
+test('Confirmation card requires BOTH admin approval and completed payment', () => {
+  const pendingPilgrim = makePilgrim({ status: 'قيد المراجعة', paymentApprovedByAdmin: false });
+  assert.equal(evaluatePilgrimConfirmationCardEligibility(pendingPilgrim).isEligible, false);
+
+  const approvedUnpaid = makePilgrim({ status: 'تم القبول', paymentApprovedByAdmin: false, paymentReceived: false });
+  const unpaidRes = evaluatePilgrimConfirmationCardEligibility(approvedUnpaid);
+  assert.equal(unpaidRes.isEligible, false);
+  assert.equal(unpaidRes.isAdminApproved, true);
+  assert.equal(unpaidRes.isPaymentCompleted, false);
+
+  const rejectedPaid = makePilgrim({ status: 'مرفوض', paymentApprovedByAdmin: true });
+  const rejectedRes = evaluatePilgrimConfirmationCardEligibility(rejectedPaid);
+  assert.equal(rejectedRes.isEligible, false);
+  assert.equal(rejectedRes.isExcluded, true);
+
+  const approvedAndPaid = makePilgrim({ status: 'مقبول ومؤكد', paymentApprovedByAdmin: true });
+  const okRes = evaluatePilgrimConfirmationCardEligibility(approvedAndPaid);
+  assert.equal(okRes.isEligible, true);
+  assert.equal(okRes.statusLabel, 'تم الاعتماد');
+});
+
+test('Confirmation card resolves all required fields and safe QR verification URL', () => {
+  const pilgrim = makePilgrim({
+    status: 'مقبول ومؤكد',
+    paymentApprovedByAdmin: true,
+    transport: 'باص',
+    selectedPackage: 'باقة الحافلات المميزة',
+    busNumber: 'حافلة 7',
+    busSeat: '18',
+    busAssemblyPoint: 'مقر المبرز — الأحساء',
+    busDepartureTime: '06:00 صباحاً',
+    flightDepartureDate: '1448-12-05',
+    assignedSupervisorName: 'أ. محمد القائم',
+  });
+
+  const data = resolvePilgrimConfirmationCardData(pilgrim);
+  assert.equal(data.fullName, 'أحمد علي حسن الموسى');
+  assert.equal(data.nationalId, '1012345678');
+  assert.equal(data.bookingNumber, 'QA1001');
+  assert.equal(data.nationality, 'سعودي');
+  assert.equal(data.mobile, '0551234567');
+  assert.equal(data.packageName, 'باقة الحافلات المميزة');
+  assert.equal(data.transportFieldLabel, 'رقم الحافلة');
+  assert.ok(data.transportValue.includes('حافلة 7'));
+  assert.equal(data.assemblyPoint, 'مقر المبرز — الأحساء');
+  assert.equal(data.departureTime, '06:00 صباحاً');
+  assert.equal(data.travelDate, '1448-12-05');
+  assert.ok(data.qrPayload.startsWith('https://qaemhajj.pages.dev/?view=portal&verify=QA1001&c='));
+  assert.ok(!data.qrPayload.includes(pilgrim.nationalId), 'QR must never leak National ID');
+  assert.ok(!data.qrPayload.includes(pilgrim.mobile), 'QR must never leak mobile');
+
+  const airData = resolvePilgrimConfirmationCardData(
+    makePilgrim({
+      status: 'مقبول ومؤكد',
+      paymentApprovedByAdmin: true,
+      transport: 'طائرة',
+      selectedPackage: 'باقة الطيران المميزة',
+      flightNumberOutbound: 'SV1120',
+      flightDepartureAirport: 'مطار الملك فهد الدولي',
+      flightDepartureTime: '08:30 صباحاً',
+    })
+  );
+  assert.equal(airData.transportFieldLabel, 'رقم الرحلة');
+  assert.ok(airData.transportValue.includes('SV1120'));
+  assert.equal(airData.assemblyPoint, 'مطار الملك فهد الدولي');
+
+  const verifyOk = verifyConfirmationCardQueryParams([pilgrim], 'QA1001', data.verificationCode);
+  assert.equal(verifyOk.matched, true);
+  assert.equal(verifyOk.isApproved, true);
+
+  const verifyTampered = verifyConfirmationCardQueryParams([pilgrim], 'QA1001', 'BADCODE');
+  assert.equal(verifyTampered.matched, false);
+});
+
+test('Confirmation card enforces strict 4x6 inch portrait PDF dimensions at 300 DPI and exact filename', () => {
+  assert.equal(CONFIRMATION_CARD_PORTRAIT_SPEC.widthInches, 4);
+  assert.equal(CONFIRMATION_CARD_PORTRAIT_SPEC.heightInches, 6);
+  assert.equal(CONFIRMATION_CARD_PORTRAIT_SPEC.orientation, 'portrait');
+  assert.equal(CONFIRMATION_CARD_PORTRAIT_SPEC.exportWidthPx, 1200);
+  assert.equal(CONFIRMATION_CARD_PORTRAIT_SPEC.exportHeightPx, 1800);
+  assert.equal(buildConfirmationCardPdfFileName('QA1001'), 'بطاقة_الحاج_QA1001.pdf');
+
+  const pdf = new jsPDF({
+    orientation: 'portrait',
+    unit: 'in',
+    format: [4, 6],
+    compress: true,
+  });
+  pdf.addPage([4, 6], 'portrait');
+  assert.equal(pdf.getNumberOfPages(), 2);
+
+  for (let page = 1; page <= 2; page += 1) {
+    pdf.setPage(page);
+    const width = pdf.internal.pageSize.getWidth();
+    const height = pdf.internal.pageSize.getHeight();
+    assert.ok(Math.abs(width - 4) < 0.01, `Expected page ${page} width 4in, got ${width}`);
+    assert.ok(Math.abs(height - 6) < 0.01, `Expected page ${page} height 6in, got ${height}`);
+    assert.ok(width < height, `Page ${page} must strictly be portrait`);
+  }
 });
 
 console.log(`\nALL ${passed} PILGRIM PORTAL EXPERIENCE TESTS PASSED!`);

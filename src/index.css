@@ -227,4 +227,51 @@ html.dark {
     break-inside: avoid !important;
     page-break-inside: avoid !important;
   }
+
+  /* 4x6 inch Portrait Pilgrim Confirmation Card Isolated Print */
+  body.qaem-printing-confirmation-card > #root {
+    display: none !important;
+  }
+
+  body.qaem-printing-confirmation-card {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  body.qaem-printing-confirmation-card .qaem-confirmation-print-root {
+    display: block !important;
+    position: static !important;
+    width: 4in !important;
+    margin: 0 auto !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  body.qaem-printing-confirmation-card .qaem-confirmation-print-page {
+    page: qaem-card-4x6-portrait;
+    width: 4in !important;
+    height: 6in !important;
+    overflow: hidden !important;
+    break-after: page !important;
+    page-break-after: always !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  body.qaem-printing-confirmation-card .qaem-confirmation-print-page:last-child {
+    break-after: auto !important;
+    page-break-after: auto !important;
+  }
+}
+
+@page qaem-card-4x6-portrait {
+  size: 4in 6in portrait;
+  margin: 0;
 }

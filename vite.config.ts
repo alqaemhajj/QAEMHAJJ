@@ -20,49 +20,71 @@ export default defineConfig(({ mode }) => {
     plugins: [
       react(),
       tailwindcss(),
-      VitePWA({
-        registerType: 'autoUpdate',
-        includeAssets: ['favicon.ico', 'favicon.png', 'apple-touch-icon.png', 'logo.png', 'og-logo.png', 'share-banner.png'],
-        manifest: {
-          id: '/',
-          name: 'قافلة القائم للحج والعمرة والزيارة',
-          short_name: 'قافلة القائم',
-          description: 'رفيقكم الموثوق في الرحلة الإيمانية — بوابة التسجيل والاستعلام والخدمات المتكاملة لضيوف الرحمن (موسم 1448هـ).',
-          theme_color: '#0B1221',
-          background_color: '#0B1221',
-          display: 'standalone',
-          start_url: '/',
-          scope: '/',
-          icons: [
-            {
-              src: '/favicon.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/logo.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/logo.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-          ],
-        },
-        workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
-          navigateFallbackDenylist: [/^\/api\//],
-        },
-        devOptions: {
-          enabled: false,
-        },
-      }),
+      ...(mode === 'production'
+        ? [
+            VitePWA({
+              registerType: 'autoUpdate',
+              includeAssets: ['favicon.ico', 'favicon.png', 'apple-touch-icon.png', 'logo.png', 'og-logo.png', 'share-banner.png'],
+              manifest: {
+                id: '/',
+                name: 'قافلة القائم للحج والعمرة والزيارة',
+                short_name: 'قافلة القائم',
+                description: 'رفيقكم الموثوق في الرحلة الإيمانية — بوابة التسجيل والاستعلام والخدمات المتكاملة لضيوف الرحمن (موسم 1448هـ).',
+                theme_color: '#0B1221',
+                background_color: '#0B1221',
+                display: 'standalone',
+                start_url: '/',
+                scope: '/',
+                icons: [
+                  {
+                    src: '/favicon.png',
+                    sizes: '192x192',
+                    type: 'image/png',
+                    purpose: 'any',
+                  },
+                  {
+                    src: '/logo.png',
+                    sizes: '512x512',
+                    type: 'image/png',
+                    purpose: 'any',
+                  },
+                  {
+                    src: '/logo.png',
+                    sizes: '512x512',
+                    type: 'image/png',
+                    purpose: 'maskable',
+                  },
+                ],
+              },
+              workbox: {
+                globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+                maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
+                navigateFallbackDenylist: [/^\/api\//, /^\/settings\//, /^\/uploads\/media\//],
+                runtimeCaching: [
+                  {
+                    urlPattern: /^\/api\/.*/i,
+                    handler: 'NetworkOnly',
+                  },
+                  {
+                    urlPattern: /^\/settings\/.*/i,
+                    handler: 'NetworkOnly',
+                  },
+                  {
+                    urlPattern: /^https:\/\/[^/]+\/api\/.*/i,
+                    handler: 'NetworkOnly',
+                  },
+                  {
+                    urlPattern: /^https:\/\/(firestore|identitytoolkit|securetoken)\.googleapis\.com\/.*/i,
+                    handler: 'NetworkOnly',
+                  },
+                ],
+              },
+              devOptions: {
+                enabled: false,
+              },
+            }),
+          ]
+        : []),
       {
         name: 'disable-vite-client-ws',
         enforce: 'post',
@@ -84,6 +106,25 @@ export default defineConfig(({ mode }) => {
     resolve: {
       alias: {
         '@': path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.'),
+      },
+    },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('node_modules')) {
+              if (id.includes('/firebase/') || id.includes('/@firebase/')) {
+                return 'vendor-firebase';
+              }
+              if (id.includes('/recharts/') || id.includes('/d3-')) {
+                return 'vendor-charts';
+              }
+              if (id.includes('/lucide-react/')) {
+                return 'vendor-icons';
+              }
+            }
+          },
+        },
       },
     },
     server: {

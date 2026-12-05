@@ -22,9 +22,7 @@ import {
   Square,
   Phone,
 } from 'lucide-react';
-import { toPng } from 'html-to-image';
 import { safeStorage } from '../../utils/safeStorage';
-import { jsPDF } from 'jspdf';
 import {
   Pilgrim,
   HajjPackage,
@@ -33,7 +31,10 @@ import {
   CampaignSettings,
 } from '../../types';
 import { PilgrimEducationalProgress } from '../../types/religiousGuidance';
-import { subscribeToCollection } from '../../lib/db';
+import { createServerPollingSubscription, SECONDARY_CATALOG_POLL_MS } from '../../lib/adminApiClient';
+import { resolveApiUrl } from '../../lib/apiClient';
+import { buildVerifiedAdminHeaders } from '../../lib/governanceDb';
+import { fetchWithTimeout } from '../../utils/safeFetch';
 import {
   getPilgrimDisplayName,
   getPilgrimEffectiveMarji,
@@ -374,18 +375,35 @@ export const CompanionsMahramRosterPanel: React.FC<CompanionsMahramRosterPanelPr
   });
 
   useEffect(() => {
-    const unsub = subscribeToCollection<PilgrimEducationalProgress>(
-      'religious_pilgrim_progress',
+    const unsub = createServerPollingSubscription<PilgrimEducationalProgress[]>(
+      async () => {
+        const headers = await buildVerifiedAdminHeaders(currentAdminUser);
+        if (!headers.Authorization) return [];
+        const resp = await fetchWithTimeout(resolveApiUrl('/api/role-workspace/educational-progress'), {
+          method: 'GET',
+          headers,
+          timeoutMs: 8000,
+        });
+        if (resp.status === 401) {
+          const err: any = new Error('Unauthorized');
+          err.status = 401;
+          throw err;
+        }
+        if (!resp.ok) return [];
+        const json = await resp.json().catch(() => ({}));
+        return Array.isArray(json?.items) ? (json.items as PilgrimEducationalProgress[]) : [];
+      },
       (docs) => {
         if (Array.isArray(docs) && docs.length > 0) {
           setProgressRecords(docs);
         }
-      }
+      },
+      { intervalMs: SECONDARY_CATALOG_POLL_MS }
     );
     return () => {
       if (typeof unsub === 'function') unsub();
     };
-  }, []);
+  }, [currentAdminUser]);
 
   const mutawwifLookup = useMemo(() => {
     const map = new Map<string, string>();
@@ -774,6 +792,10 @@ export const CompanionsMahramRosterPanel: React.FC<CompanionsMahramRosterPanelPr
     if (isGeneratingPdf || !pdfPageRef.current || orderedActiveColumns.length === 0) return;
     setIsGeneratingPdf(true);
     try {
+      const [{ toPng }, { jsPDF }] = await Promise.all([
+        import('html-to-image'),
+        import('jspdf'),
+      ]);
       const pdfOrientation = getAutoOrientationForColumnCount(orderedActiveColumns.length);
       const pdf = new jsPDF({
         orientation: pdfOrientation,

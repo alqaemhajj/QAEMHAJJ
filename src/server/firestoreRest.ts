@@ -1,15 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  setDoc,
-} from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { getServerStore, isCloudStagingOrProdEnvironment, isSigningSecretConfigured } from './serverDb';
 import {
   AdminUser,
   AdvisorInquiryLog,
@@ -82,6 +74,9 @@ function sanitizeFirestoreValue(val: any): any {
   }
   if (typeof val.seconds === 'number' && typeof val.nanoseconds === 'number') {
     return new Date(val.seconds * 1000).toISOString();
+  }
+  if (typeof val._seconds === 'number' && typeof val._nanoseconds === 'number') {
+    return new Date(val._seconds * 1000).toISOString();
   }
   if (Array.isArray(val)) {
     return val.map(sanitizeFirestoreValue);
@@ -167,16 +162,47 @@ export interface VerifiedAdminContext {
   adminUser?: AdminUser;
 }
 
-const SESSION_SIGNING_SECRET =
-  (process.env.SESSION_SIGNING_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+const RAW_SESSION_SECRET = (process.env.SESSION_SIGNING_SECRET || '').trim();
+const SESSION_SIGNING_SECRET = isSigningSecretConfigured(RAW_SESSION_SECRET)
+  ? RAW_SESSION_SECRET
+  : crypto.randomBytes(32).toString('hex');
 
-export function issueAdminSessionToken(adminUser: Pick<AdminUser, 'id' | 'username' | 'role'>): string {
+// Server-side Session Revocation Registry (immediate invalidation on logout, suspension, or password change)
+const revokedSessionJtis = new Map<string, number>(); // jti -> expiresAtMs
+const adminRevokedBeforeMs = new Map<string, number>(); // adminId -> timestampMs
+
+function pruneExpiredRevocations() {
+  const now = Date.now();
+  if (revokedSessionJtis.size > 5000) {
+    for (const [jti, exp] of revokedSessionJtis.entries()) {
+      if (exp < now) revokedSessionJtis.delete(jti);
+    }
+  }
+}
+
+export interface SignedSessionClaim {
+  uid: string;
+  username: string;
+  role: string;
+  jti: string;
+  sv: number;
+  iat: number;
+  exp: number;
+}
+
+export function issueAdminSessionToken(
+  adminUser: Pick<AdminUser, 'id' | 'username' | 'role'> & { sessionVersion?: number }
+): string {
+  const now = Date.now();
   const payload = Buffer.from(
     JSON.stringify({
       uid: adminUser.id,
       username: adminUser.username,
       role: adminUser.role,
-      exp: Date.now() + 12 * 60 * 60 * 1000,
+      jti: crypto.randomBytes(16).toString('hex'),
+      sv: typeof adminUser.sessionVersion === 'number' && adminUser.sessionVersion >= 1 ? adminUser.sessionVersion : 1,
+      iat: now,
+      exp: now + 12 * 60 * 60 * 1000,
     }),
     'utf-8'
   ).toString('base64url');
@@ -184,7 +210,7 @@ export function issueAdminSessionToken(adminUser: Pick<AdminUser, 'id' | 'userna
   return `qaem_sess_${payload}.${sig}`;
 }
 
-export function verifyAdminSessionToken(token: string): { uid: string; username: string; role: string } | null {
+export function verifyAdminSessionToken(token: string): SignedSessionClaim | null {
   if (!token.startsWith('qaem_sess_')) return null;
   const raw = token.slice('qaem_sess_'.length);
   const parts = raw.split('.');
@@ -199,14 +225,61 @@ export function verifyAdminSessionToken(token: string): { uid: string; username:
   try {
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8'));
     if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) return null;
+    const jti = String(parsed.jti || '');
+    const uid = String(parsed.uid || '');
+    const iat = typeof parsed.iat === 'number' ? parsed.iat : 0;
+    if (jti && revokedSessionJtis.has(jti)) {
+      return null;
+    }
+    const revokedBefore = uid ? adminRevokedBeforeMs.get(uid) : undefined;
+    if (revokedBefore && iat <= revokedBefore) {
+      return null;
+    }
     return {
-      uid: String(parsed.uid || ''),
+      uid,
       username: String(parsed.username || ''),
       role: String(parsed.role || ''),
+      jti,
+      sv: typeof parsed.sv === 'number' ? parsed.sv : 1,
+      iat,
+      exp: parsed.exp,
     };
   } catch {
     return null;
   }
+}
+
+export function revokeAdminSessionToken(token: string): boolean {
+  const claim = verifyAdminSessionToken(token);
+  if (!claim) return false;
+  pruneExpiredRevocations();
+  if (claim.jti) {
+    revokedSessionJtis.set(claim.jti, claim.exp);
+    return true;
+  }
+  return false;
+}
+
+export function revokeAllSessionsForAdmin(adminId: string): void {
+  if (!adminId) return;
+  adminRevokedBeforeMs.set(adminId, Date.now());
+}
+
+export function clearRevocationsForTesting(): void {
+  revokedSessionJtis.clear();
+  adminRevokedBeforeMs.clear();
+}
+
+export function sanitizeAdminUserForClient(user: AdminUser): Omit<AdminUser, 'pin' | 'totpSecret'> & {
+  pin: '';
+  hasTotpConfigured: boolean;
+} {
+  const { pin: _pin, totpSecret: _totpSecret, ...safeRest } = user;
+  return {
+    ...safeRest,
+    pin: '',
+    hasTotpConfigured: Boolean(user.totpEnabled && user.totpSecret),
+  };
 }
 
 export async function verifyAdminRequest(
@@ -226,7 +299,7 @@ export async function verifyAdminRequest(
   let emailVerified = false;
   let displayName = '';
   let isAnonymous = true;
-  let signedSessionClaim: { uid: string; username: string; role: string } | null = null;
+  let signedSessionClaim: SignedSessionClaim | null = null;
 
   if (idToken) {
     if (idToken.startsWith('qaem_sess_')) {
@@ -332,11 +405,11 @@ export async function verifyAdminRequest(
     };
   }
 
-  // 2. Load adminUsers from Firestore via Firebase SDK
+  // 2. Load adminUsers from Firestore via unified ServerStoreAdapter (Admin SDK in Staging/Production)
   let adminsList: any[] = [];
   try {
-    const snap = await getDocs(collection(db, 'adminUsers'));
-    adminsList = snap.docs.map((d) => sanitizeFirestoreDoc<any>(d.data(), d.id));
+    const docs = await getServerStore().listCollection<any>('adminUsers');
+    adminsList = docs.map((d) => sanitizeFirestoreDoc<any>(d, d.id));
   } catch {
     // fallback if offline
   }
@@ -367,6 +440,18 @@ export async function verifyAdminRequest(
       authorized: false,
       status: 403,
       error: 'تم تعليق صلاحيات هذا الحساب الإداري.',
+    };
+  }
+
+  const liveSessionVersion =
+    typeof matchedAdmin.sessionVersion === 'number' && matchedAdmin.sessionVersion >= 1
+      ? matchedAdmin.sessionVersion
+      : 1;
+  if (signedSessionClaim && signedSessionClaim.sv < liveSessionVersion) {
+    return {
+      authorized: false,
+      status: 401,
+      error: 'انتهت صلاحية الجلسة بسبب تحديث بيانات الحساب أو تسجيل الخروج الشامل. يرجى إعادة تسجيل الدخول.',
     };
   }
 
@@ -418,8 +503,8 @@ export async function listCollectionRest<T = Record<string, any>>(
   collectionPath: string,
   _bearerToken?: string
 ): Promise<Array<T & { id: string }>> {
-  const snap = await getDocs(collection(db, collectionPath));
-  return snap.docs.map((d) => sanitizeFirestoreDoc<T>(d.data(), d.id));
+  const docs = await getServerStore().listCollection<T>(collectionPath);
+  return docs.map((d) => sanitizeFirestoreDoc<T>(d, d.id));
 }
 
 export interface CampaignSettingsResult {
@@ -451,9 +536,9 @@ export async function getCampaignSettingsServer(options?: {
   }
 
   try {
-    const snap = await getDoc(doc(db, 'settings', 'campaign'));
-    if (snap.exists()) {
-      const parsed = sanitizeFirestoreDoc<CampaignSettings>(snap.data(), snap.id);
+    const docData = await getServerStore().getDoc<CampaignSettings>('settings', 'campaign');
+    if (docData) {
+      const parsed = sanitizeFirestoreDoc<CampaignSettings>(docData, docData.id);
       const merged: CampaignSettings = {
         ...defaultCampaignSettings,
         ...parsed,
@@ -570,8 +655,9 @@ export async function saveCampaignSettingsServer(
   }
 
   try {
-    await setDoc(
-      doc(db, 'settings', 'campaign'),
+    await getServerStore().setDoc(
+      'settings',
+      'campaign',
       {
         ...merged,
         updatedAtIso: new Date().toISOString(),
@@ -754,9 +840,10 @@ export async function getManasikStagesServer(): Promise<ManasikStage[]> {
     return manasikMemCache.data;
   }
   try {
-    const [docs, metaSnap] = await Promise.all([
+    const store = getServerStore();
+    const [docs, metaDoc] = await Promise.all([
       listCollectionRest<ManasikStage>('manasik_stages'),
-      getDoc(doc(db, 'settings', 'manasikMeta')).catch(() => null),
+      store.getDoc<{ isSeeded?: boolean }>('settings', 'manasikMeta').catch(() => null),
     ]);
     const sorted = [...docs]
       .map((st) => ({
@@ -767,7 +854,7 @@ export async function getManasikStagesServer(): Promise<ManasikStage[]> {
       }))
       .sort((a, b) => (a.order || 0) - (b.order || 0));
 
-    const wasSeeded = Boolean(metaSnap && metaSnap.exists() && metaSnap.data()?.isSeeded);
+    const wasSeeded = Boolean(metaDoc && metaDoc.isSeeded);
     if (sorted.length > 0 || wasSeeded) {
       manasikMemCache = { data: sorted, expiresAt: Date.now() + MEM_TTL_MS };
       writeJsonCache(MANASIK_CACHE_FILE, sorted);
@@ -813,7 +900,7 @@ export async function saveAdvisorKnowledgeItemServer(
   writeJsonCache(KNOWLEDGE_CACHE_FILE, nextList);
 
   try {
-    await setDoc(doc(db, 'advisor_knowledge', docId), item, { merge: true });
+    await getServerStore().setDoc('advisor_knowledge', docId, item, { merge: true });
     return { ok: true, item };
   } catch (err: any) {
     return {
@@ -837,7 +924,7 @@ export async function deleteAdvisorKnowledgeItemServer(
   writeJsonCache(KNOWLEDGE_CACHE_FILE, nextList);
 
   try {
-    await deleteDoc(doc(db, 'advisor_knowledge', docId));
+    await getServerStore().deleteDoc('advisor_knowledge', docId);
     return { ok: true };
   } catch (err: any) {
     return {
@@ -854,7 +941,7 @@ export async function logAdvisorInquiryServer(entry: AdvisorInquiryLog): Promise
 
   try {
     const docId = entry.id.replace(/[^a-zA-Z0-9_-]/g, '');
-    await setDoc(doc(db, 'advisor_inquiries', docId), entry, { merge: true });
+    await getServerStore().setDoc('advisor_inquiries', docId, entry, { merge: true });
   } catch {
     // Non-blocking audit log
   }

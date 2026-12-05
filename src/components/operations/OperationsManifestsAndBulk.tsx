@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import ExcelJS from 'exceljs';
+import type ExcelJS from 'exceljs';
 import {
   AlertCircle,
   CheckCircle2,
@@ -17,7 +17,6 @@ import type {
   OperationalHotel,
 } from '../../types/operations';
 import {
-  diffPilgrimLogisticsChanges,
   isPilgrimActiveForOps,
   RawBulkImportRow,
   validateBulkOperationsRows,
@@ -27,7 +26,11 @@ import {
   resolvePilgrimFileNumber,
   resolvePilgrimFullName,
 } from '../../utils/pilgrimJourneyEngine';
-import { recordActivityLog, updateDocument } from '../../lib/db';
+import { getAdminAuthHeaders } from '../../lib/adminApiClient';
+import {
+  resolveApiUrl,
+  SERVER_API_REQUIRED_ERROR,
+} from '../../lib/apiClient';
 
 interface OperationsManifestsAndBulkProps {
   mode: 'bulk' | 'manifests';
@@ -37,6 +40,7 @@ interface OperationsManifestsAndBulkProps {
   buses: OperationalBus[];
   hotels: OperationalHotel[];
   actorName: string;
+  canManageOperations?: boolean;
   onPilgrimPatched?: (pilgrimId: string, patch: Partial<Pilgrim>) => void;
 }
 
@@ -56,6 +60,7 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
   buses,
   hotels,
   actorName,
+  canManageOperations = true,
   onPilgrimPatched,
 }) => {
   const activePilgrims = useMemo(
@@ -65,6 +70,7 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
 
   // ================= BULK EXCEL IMPORT STATE =================
   const [preview, setPreview] = useState<BulkImportValidationSummary | null>(null);
+  const [lastRawRows, setLastRawRows] = useState<RawBulkImportRow[]>([]);
   const [parsing, setParsing] = useState(false);
   const [committing, setCommitting] = useState(false);
   const [importMessage, setImportMessage] = useState<{
@@ -77,7 +83,9 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
   const [selectedFilterVal, setSelectedFilterVal] = useState<string>('all');
 
   const handleDownloadTemplate = async () => {
-    const wb = new ExcelJS.Workbook();
+    const ExcelJSMod = await import('exceljs');
+    const ExcelJSRuntime = (ExcelJSMod as any).default || ExcelJSMod;
+    const wb: ExcelJS.Workbook = new ExcelJSRuntime.Workbook();
     const ws = wb.addWorksheet('نموذج التحديث الجماعي', { views: [{ rightToLeft: true }] });
     ws.columns = [
       { header: 'رقم الهوية أو الملف', key: 'identifier', width: 22 },
@@ -90,6 +98,8 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
       { header: 'غرفة مكة', key: 'roomNumberMakkah', width: 14 },
       { header: 'غرفة المدينة', key: 'roomNumberMadinah', width: 14 },
       { header: 'تسكين منى', key: 'roomNumberMina', width: 16 },
+      { header: 'تاريخ الدخول', key: 'checkInDate', width: 16 },
+      { header: 'تاريخ الخروج', key: 'checkOutDate', width: 16 },
     ];
     ws.getRow(1).font = { bold: true };
     if (activePilgrims[0]) {
@@ -104,6 +114,8 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
         roomNumberMakkah: activePilgrims[0].roomNumberMakkah || '301',
         roomNumberMadinah: activePilgrims[0].roomNumberMadinah || '204',
         roomNumberMina: activePilgrims[0].roomNumberMina || 'مخيم أ',
+        checkInDate: activePilgrims[0].roomCheckInDate || '2027-05-10',
+        checkOutDate: activePilgrims[0].roomCheckOutDate || '2027-05-20',
       });
     }
     const buf = await wb.xlsx.writeBuffer();
@@ -127,7 +139,9 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
 
     try {
       const buffer = await file.arrayBuffer();
-      const wb = new ExcelJS.Workbook();
+      const ExcelJSMod = await import('exceljs');
+      const ExcelJSRuntime = (ExcelJSMod as any).default || ExcelJSMod;
+      const wb: ExcelJS.Workbook = new ExcelJSRuntime.Workbook();
       await wb.xlsx.load(buffer);
       const ws = wb.worksheets[0];
       if (!ws) {
@@ -163,6 +177,8 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
         const roomNumberMakkah = pick(row, ['غرفة مكة', 'غرفة مكة المكرمة', 'roomNumberMakkah'], 8);
         const roomNumberMadinah = pick(row, ['غرفة المدينة', 'غرفة المدينة المنورة', 'roomNumberMadinah'], 9);
         const roomNumberMina = pick(row, ['تسكين منى', 'مخيم منى', 'roomNumberMina'], 10);
+        const checkInDate = pick(row, ['تاريخ الدخول', 'checkInDate'], 11);
+        const checkOutDate = pick(row, ['تاريخ الخروج', 'checkOutDate'], 12);
 
         if (
           !identifier &&
@@ -172,7 +188,9 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
           !flightNumber &&
           !roomNumberMakkah &&
           !roomNumberMadinah &&
-          !roomNumberMina
+          !roomNumberMina &&
+          !checkInDate &&
+          !checkOutDate
         ) {
           return;
         }
@@ -187,6 +205,8 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
           roomNumberMakkah,
           roomNumberMadinah,
           roomNumberMina,
+          checkInDate,
+          checkOutDate,
         });
       });
 
@@ -201,7 +221,9 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
         buses,
         hotels,
         groups,
+        flights,
       });
+      setLastRawRows(rawRows);
       setPreview(summary);
     } catch {
       setImportMessage({
@@ -215,11 +237,18 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
   };
 
   const handleCommitValidRows = async () => {
+    if (!canManageOperations) {
+      setImportMessage({
+        type: 'error',
+        text: 'لا تملك صلاحية اعتماد التحديث الجماعي عبر Excel.',
+      });
+      return;
+    }
     if (!preview) return;
     if (preview.errorRows > 0) {
       setImportMessage({
         type: 'error',
-        text: 'يحتوي الملف على صفوف بها أخطاء أو تعارضات. لن يتم اعتماد البيانات غير الصالحة؛ يرجى تصحيح الملف أولاً.',
+        text: 'تم إيقاف الحفظ (نظام الكل أو لا شيء): يحتوي الملف على صفوف بها أخطاء أو تعارضات. لن يتم حفظ أي صف حتى تصحيح جميع الأخطاء.',
       });
       return;
     }
@@ -227,60 +256,46 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
 
     setCommitting(true);
     setImportMessage(null);
-    let updatedCount = 0;
 
     try {
-      for (const row of preview.rows) {
-        if (row.status !== 'valid' || !row.matchedPilgrimId) continue;
-        const pilgrim = activePilgrims.find((p) => p.id === row.matchedPilgrimId);
-        if (!pilgrim) continue;
+      const headers = await getAdminAuthHeaders();
+      const resp = await fetch(resolveApiUrl('/api/operations/bulk-import/commit'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ rows: lastRawRows, mode: 'all_or_nothing' }),
+      }).catch(() => null);
 
-        const patch: Partial<Pilgrim> = {};
-        if (row.groupNumber) {
-          patch.groupNumber = row.groupNumber;
-          const grp = groups.find((g) => g.groupNumber.trim() === row.groupNumber);
-          if (grp) {
-            patch.groupName = grp.name;
-            if (grp.supervisorName) patch.assignedSupervisorName = grp.supervisorName;
-          }
-        }
-        if (row.busNumber) patch.busNumber = row.busNumber;
-        if (row.busSeat) patch.busSeat = row.busSeat;
-        if (row.flightNumber) patch.flightNumberOutbound = row.flightNumber;
-        if (row.flightTicketNumber) patch.flightTicketNumber = row.flightTicketNumber;
-        if (row.flightSeatNumber) patch.flightSeatNumber = row.flightSeatNumber;
-        if (row.roomNumberMakkah) {
-          patch.roomNumberMakkah = row.roomNumberMakkah;
-          patch.roomNumber = row.roomNumberMakkah;
-        }
-        if (row.roomNumberMadinah) patch.roomNumberMadinah = row.roomNumberMadinah;
-        if (row.roomNumberMina) patch.roomNumberMina = row.roomNumberMina;
-
-        const changes = diffPilgrimLogisticsChanges(pilgrim, patch);
-        if (changes.length === 0) continue;
-
-        await updateDocument('pilgrims', pilgrim.id, patch);
-        onPilgrimPatched?.(pilgrim.id, patch);
-        updatedCount += 1;
-
-        recordActivityLog({
-          adminId: actorName,
-          adminName: actorName,
-          category: 'إدارة الحجاج',
-          action: 'تحديث جماعي (استيراد Excel)',
-          target: resolvePilgrimFullName(pilgrim),
-          previousValue: changes.map((c) => `${c.label}: ${c.previousValue}`).join(' | '),
-          newValue: changes.map((c) => `${c.label}: ${c.newValue}`).join(' | '),
-        }).catch(() => {});
+      if (!resp) {
+        setImportMessage({
+          type: 'error',
+          text: SERVER_API_REQUIRED_ERROR,
+        });
+        return;
       }
 
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 401 || resp.status === 403 || resp.status === 422 || !resp.ok) {
+        if (data.summary) setPreview(data.summary);
+        setImportMessage({
+          type: 'error',
+          text: data.error || 'رفض الخادم اعتماد الملف لوجود أخطاء أو لعدم توفر الصلاحية.',
+        });
+        return;
+      }
+
+      if (Array.isArray(data.committedPatches)) {
+        for (const item of data.committedPatches) {
+          onPilgrimPatched?.(item.pilgrimId, item.patch);
+        }
+      }
       setImportMessage({
         type: 'success',
-        text: `تم اعتماد وحفظ التحديث الجماعي بنجاح لـ ${updatedCount} حاج مع تسجيل كافة القيم السابقة والجديدة.`,
+        text: `تم الفحص وإعادة التحقق على الخادم وحفظ التحديث الجماعي بنجاح — المقبولة: ${data.acceptedCount} | المرفوضة: ${data.rejectedCount || 0}.`,
       });
       setPreview(null);
+      setLastRawRows([]);
     } catch {
-      setImportMessage({ type: 'error', text: 'حدث خطأ أثناء حفظ بعض الصفوف.' });
+      setImportMessage({ type: 'error', text: 'حدث خطأ أثناء حفظ التحديث الجماعي.' });
     } finally {
       setCommitting(false);
     }
@@ -440,7 +455,9 @@ export const OperationsManifestsAndBulk: React.FC<OperationsManifestsAndBulkProp
   }, [manifestType, selectedFilterVal, activePilgrims]);
 
   const handleExportManifestExcel = async () => {
-    const wb = new ExcelJS.Workbook();
+    const ExcelJSMod = await import('exceljs');
+    const ExcelJSRuntime = (ExcelJSMod as any).default || ExcelJSMod;
+    const wb: ExcelJS.Workbook = new ExcelJSRuntime.Workbook();
     const ws = wb.addWorksheet(manifestData.title.slice(0, 30), { views: [{ rightToLeft: true }] });
     ws.addRow(manifestData.headers);
     ws.getRow(1).font = { bold: true };

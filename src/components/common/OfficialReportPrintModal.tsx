@@ -12,8 +12,6 @@ import {
   ChevronDown,
   ChevronUp,
 } from 'lucide-react';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
 import { exportAlQaemExcelReport, AlQaemExcelSummaryItem } from '../../utils/alqaemExcelEngine';
 
 export interface OfficialReportPrintModalProps {
@@ -187,6 +185,10 @@ export const OfficialReportPrintModal: React.FC<OfficialReportPrintModalProps> =
     document.body.appendChild(tempContainer);
 
     try {
+      const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([
+        import('html2canvas'),
+        import('jspdf'),
+      ]);
       const canvas = await html2canvas(clonedNode, {
         scale: 2,
         useCORS: true,

@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import {
   Shield,
   ShieldCheck,
@@ -16,13 +15,8 @@ import {
   Filter,
 } from 'lucide-react';
 import { ActivityLog, AdminUser } from '../types';
-import {
-  getLocalDateString,
-  getCachedActivityLogs,
-  getActivityLogsDayCount,
-  fetchActivityLogsPageByDate,
-  fetchAllActivityLogsForDate,
-} from '../lib/db';
+import { getLocalDateString } from '../utils/dateUtils';
+import { fetchDailyAuditLogsApi } from '../lib/governanceDb';
 import { exportAlQaemExcelReport, AlQaemExcelSummaryItem } from '../utils/alqaemExcelEngine';
 
 const PAGE_SIZE = 100;
@@ -107,50 +101,6 @@ function getCategoryBadgeStyle(cat?: string): string {
   }
 }
 
-function matchesActivityFilters(
-  log: ActivityLog,
-  searchQuery: string,
-  categoryFilter: string,
-  userFilter: string
-): boolean {
-  const q = searchQuery.trim().toLowerCase();
-  const matchesQuery =
-    !q ||
-    (log.adminName && log.adminName.toLowerCase().includes(q)) ||
-    (log.username && log.username.toLowerCase().includes(q)) ||
-    (log.action && log.action.toLowerCase().includes(q)) ||
-    (log.target && log.target.toLowerCase().includes(q)) ||
-    (log.details && log.details.toLowerCase().includes(q)) ||
-    (log.previousValue && log.previousValue.toLowerCase().includes(q)) ||
-    (log.newValue && log.newValue.toLowerCase().includes(q));
-
-  const matchesCategory = categoryFilter === 'all' || log.category === categoryFilter;
-  const matchesUser = userFilter === 'all' || log.adminName === userFilter;
-
-  return Boolean(matchesQuery && matchesCategory && matchesUser);
-}
-
-function mergeLocalTodayLogs(remoteLogs: ActivityLog[], dateStr: string): ActivityLog[] {
-  const localToday = (getCachedActivityLogs() as ActivityLog[]).filter(
-    (l) => (l?.date || (typeof l?.timestamp === 'string' ? l.timestamp.split('T')[0] : '')) === dateStr
-  );
-  if (localToday.length === 0) return remoteLogs;
-
-  const map = new Map<string, ActivityLog>();
-  for (const item of remoteLogs) {
-    if (item?.id) map.set(item.id, item);
-  }
-  for (const item of localToday) {
-    if (item?.id && !map.has(item.id)) {
-      map.set(item.id, item);
-    }
-  }
-  return Array.from(map.values())
-    .sort((a, b) =>
-      String(b.timestamp || b.date || '').localeCompare(String(a.timestamp || a.date || ''))
-    );
-}
-
 export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
   adminUsers,
   currentAdminUser,
@@ -174,9 +124,8 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
   const [isExporting, setIsExporting] = useState<'excel' | 'pdf' | null>(null);
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
 
-  // Refs for cursor-based server-side pagination & single-day filter cache
-  const pageCursorsRef = useRef<Map<number, QueryDocumentSnapshot<DocumentData>>>(new Map());
-  const fullDayCacheRef = useRef<{ dateStr: string; items: ActivityLog[] } | null>(null);
+  const [availableDayUsers, setAvailableDayUsers] = useState<string[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const requestIdRef = useRef<number>(0);
   const tableTopRef = useRef<HTMLDivElement | null>(null);
 
@@ -185,10 +134,8 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
   );
   const isTodaySelected = selectedDate === todayDateStr;
 
-  // Reset cursors & day cache when the selected date or manual refresh changes
   const resetDateCaches = useCallback(() => {
-    pageCursorsRef.current.clear();
-    fullDayCacheRef.current = null;
+    setLoadError(null);
   }, []);
 
   // Auto-reset pagination to Page 1 whenever date or any filter changes
@@ -246,122 +193,37 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
     return () => window.removeEventListener('qaem-activity-logged', onLocalActivity);
   }, [selectedDate, resetDateCaches]);
 
-  // Core server-side query loader (Single day, 100 docs/page via Firestore cursors)
+  // Core server-side query loader (Single day, 100 docs/page via Express Governance API)
   useEffect(() => {
     const currentReqId = ++requestIdRef.current;
     let cancelled = false;
 
     const loadData = async () => {
       setIsLoading(true);
+      setLoadError(null);
       try {
-        if (!hasActiveFilter) {
-          // Pure server-side mode: fetch exact day count (1 aggregation read) + ONLY 100 docs for currentPage!
-          const countPromise =
-            currentPage === 1 || dayTotalCount === 0
-              ? getActivityLogsDayCount(selectedDate)
-              : Promise.resolve(dayTotalCount);
+        const res = await fetchDailyAuditLogsApi({
+          date: selectedDate,
+          page: currentPage,
+          pageSize: PAGE_SIZE,
+          q: searchQuery,
+          category: categoryFilter,
+          user: userFilter,
+        });
+        if (cancelled || currentReqId !== requestIdRef.current) return;
 
-          // Resolve cursor for target page
-          let cursorToUse: QueryDocumentSnapshot<DocumentData> | null = null;
-          if (currentPage > 1) {
-            cursorToUse = pageCursorsRef.current.get(currentPage - 1) || null;
-            // If user jumped directly to a later page without visiting intermediate pages, walk cursors cleanly
-            if (!cursorToUse) {
-              let highestCachedPage = 0;
-              pageCursorsRef.current.forEach((_, pNum) => {
-                if (pNum < currentPage && pNum > highestCachedPage) {
-                  highestCachedPage = pNum;
-                }
-              });
-              let stepCursor =
-                highestCachedPage > 0
-                  ? pageCursorsRef.current.get(highestCachedPage) || null
-                  : null;
-              for (let stepPage = highestCachedPage + 1; stepPage < currentPage; stepPage++) {
-                const stepRes = await fetchActivityLogsPageByDate<ActivityLog>({
-                  dateStr: selectedDate,
-                  pageSize: PAGE_SIZE,
-                  cursor: stepCursor,
-                });
-                if (cancelled || currentReqId !== requestIdRef.current) return;
-                if (stepRes.lastDoc) {
-                  pageCursorsRef.current.set(stepPage, stepRes.lastDoc);
-                  stepCursor = stepRes.lastDoc;
-                } else {
-                  stepCursor = null;
-                  break;
-                }
-              }
-              cursorToUse = stepCursor;
-            }
-          }
+        setPageLogs((res.items || []) as ActivityLog[]);
+        setDayTotalCount(res.dayTotalCount || 0);
+        setFilteredTotalCount(res.filteredTotalCount || 0);
+        setAvailableDayUsers(Array.isArray(res.availableUsers) ? res.availableUsers : []);
 
-          const [serverCount, pageRes] = await Promise.all([
-            countPromise,
-            fetchActivityLogsPageByDate<ActivityLog>({
-              dateStr: selectedDate,
-              pageSize: PAGE_SIZE,
-              cursor: cursorToUse,
-            }),
-          ]);
-
-          if (cancelled || currentReqId !== requestIdRef.current) return;
-
-          if (pageRes.lastDoc) {
-            pageCursorsRef.current.set(currentPage, pageRes.lastDoc);
-          }
-
-          let items = pageRes.items;
-          let resolvedTotal = serverCount;
-
-          // On Page 1 of Today, merge any ultra-fresh local log that hasn't finished indexing yet
-          if (selectedDate === getLocalDateString() && currentPage === 1) {
-            const merged = mergeLocalTodayLogs(items, selectedDate);
-            const extraCount = Math.max(0, merged.length - items.length);
-            items = merged.slice(0, PAGE_SIZE);
-            resolvedTotal = Math.max(serverCount + extraCount, items.length);
-          } else {
-            const minCountFromPage = (currentPage - 1) * PAGE_SIZE + items.length;
-            resolvedTotal = Math.max(serverCount, minCountFromPage);
-          }
-
-          setPageLogs(items);
-          setDayTotalCount(resolvedTotal);
-          setFilteredTotalCount(resolvedTotal);
-
-          if (selectedDate === getLocalDateString() && onTodayCountChange) {
-            onTodayCountChange(resolvedTotal);
-          }
-        } else {
-          // Filtered mode (strictly scoped to the single selectedDate!)
-          let allDayItems: ActivityLog[];
-          if (fullDayCacheRef.current && fullDayCacheRef.current.dateStr === selectedDate) {
-            allDayItems = fullDayCacheRef.current.items;
-          } else {
-            const fetchedDay = await fetchAllActivityLogsForDate<ActivityLog>(selectedDate);
-            if (cancelled || currentReqId !== requestIdRef.current) return;
-            allDayItems =
-              selectedDate === getLocalDateString()
-                ? mergeLocalTodayLogs(fetchedDay, selectedDate)
-                : fetchedDay;
-            fullDayCacheRef.current = { dateStr: selectedDate, items: allDayItems };
-          }
-
-          const matched = allDayItems.filter((log) =>
-            matchesActivityFilters(log, searchQuery, categoryFilter, userFilter)
-          );
-          const totalMatched = matched.length;
-          const maxPage = Math.max(1, Math.ceil(totalMatched / PAGE_SIZE));
-          const safePage = Math.min(currentPage, maxPage);
-          const startIdx = (safePage - 1) * PAGE_SIZE;
-
-          setDayTotalCount(allDayItems.length);
-          setFilteredTotalCount(totalMatched);
-          setPageLogs(matched.slice(startIdx, startIdx + PAGE_SIZE));
-
-          if (selectedDate === getLocalDateString() && onTodayCountChange) {
-            onTodayCountChange(allDayItems.length);
-          }
+        if (selectedDate === getLocalDateString() && onTodayCountChange) {
+          onTodayCountChange(res.dayTotalCount || 0);
+        }
+      } catch (err: any) {
+        if (!cancelled && currentReqId === requestIdRef.current) {
+          setPageLogs([]);
+          setLoadError(err?.message || 'تعذر جلب سجل النشاطات اليومي من الخادم.');
         }
       } finally {
         if (!cancelled && currentReqId === requestIdRef.current) {
@@ -385,16 +247,14 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
       const label = (u.fullName || u.username || '').trim();
       if (label) names.add(label);
     });
+    availableDayUsers.forEach((uName) => {
+      if (uName) names.add(uName);
+    });
     pageLogs.forEach((l) => {
       if (l.adminName) names.add(l.adminName);
     });
-    if (fullDayCacheRef.current?.dateStr === selectedDate) {
-      fullDayCacheRef.current.items.forEach((l) => {
-        if (l.adminName) names.add(l.adminName);
-      });
-    }
     return Array.from(names).sort((a, b) => a.localeCompare(b, 'ar'));
-  }, [adminUsers, pageLogs, selectedDate]);
+  }, [adminUsers, availableDayUsers, pageLogs]);
 
   // Stats for displayed day/page
   const effectiveTotal = hasActiveFilter ? filteredTotalCount : dayTotalCount;
@@ -431,22 +291,14 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
       return pageLogs;
     }
 
-    let allDayItems: ActivityLog[];
-    if (fullDayCacheRef.current && fullDayCacheRef.current.dateStr === selectedDate) {
-      allDayItems = fullDayCacheRef.current.items;
-    } else {
-      const fetched = await fetchAllActivityLogsForDate<ActivityLog>(selectedDate);
-      allDayItems =
-        selectedDate === getLocalDateString()
-          ? mergeLocalTodayLogs(fetched, selectedDate)
-          : fetched;
-      fullDayCacheRef.current = { dateStr: selectedDate, items: allDayItems };
-    }
-
-    if (!hasActiveFilter) return allDayItems;
-    return allDayItems.filter((log) =>
-      matchesActivityFilters(log, searchQuery, categoryFilter, userFilter)
-    );
+    const res = await fetchDailyAuditLogsApi({
+      date: selectedDate,
+      q: searchQuery,
+      category: categoryFilter,
+      user: userFilter,
+      all: true,
+    });
+    return (res.items || []) as ActivityLog[];
   };
 
   const buildFilterSummaryText = () => {
@@ -912,6 +764,11 @@ export const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
         {/* شريط ملخص اليوم المعروض */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 rounded-2xl bg-amber-50/70 dark:bg-slate-950/90 border border-amber-200/80 dark:border-slate-800">
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            {loadError && (
+              <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-red-100 dark:bg-red-500/15 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-500/30">
+                {loadError}
+              </span>
+            )}
             <span
               className={`px-2.5 py-0.5 rounded-lg text-[11px] font-black border ${
                 isTodaySelected

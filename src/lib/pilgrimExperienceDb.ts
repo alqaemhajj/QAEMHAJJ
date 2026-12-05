@@ -1,16 +1,9 @@
 import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import { db } from './firebase';
-import { recordActivityLog, setDocument, subscribeToCollection } from './db';
+  createServerPollingSubscription,
+  SECONDARY_CATALOG_POLL_MS,
+} from './adminApiClient';
+import { resolveApiUrl } from './apiClient';
+import { buildVerifiedAdminHeaders, recordAuditEvent } from './governanceDb';
 import type { Pilgrim, PilgrimNotification } from '../types';
 import type { PilgrimJourneyRecord } from '../types/pilgrimJourney';
 import type {
@@ -21,24 +14,34 @@ import type {
 import {
   AutoPilgrimNotificationDraft,
   isSafeProtectedDocumentUrl,
-  matchesPilgrimAudience,
   sanitizePublicBroadcastText,
 } from '../utils/pilgrimPortalEngine';
+import { fetchWithTimeout } from '../utils/safeFetch';
 
 export const JOURNEY_SCHEDULE_COLLECTION = 'journey_schedule_events';
 export const PILGRIM_GUIDE_COLLECTION = 'pilgrim_guide_items';
 
 // ============================================================================
-// 1. Journey Schedule CRUD & Real-time Subscriptions
+// 1. Journey Schedule CRUD & Server-Polled Subscriptions
 // ============================================================================
 
 export function subscribeToJourneySchedule(
   onData: (events: JourneyScheduleEvent[]) => void
 ): () => void {
-  return subscribeToCollection<JourneyScheduleEvent>(JOURNEY_SCHEDULE_COLLECTION, (rows) => {
-    const sorted = [...rows].sort((a, b) => (a.order ?? 99) - (b.order ?? 99));
-    onData(sorted);
-  });
+  return createServerPollingSubscription(
+    async () => {
+      const resp = await fetchWithTimeout(resolveApiUrl('/api/content/journey-schedule'), {
+        method: 'GET',
+        timeoutMs: 8000,
+      });
+      if (!resp.ok) return [];
+      const json = await resp.json().catch(() => ({}));
+      const rows = Array.isArray(json?.events) ? (json.events as JourneyScheduleEvent[]) : [];
+      return [...rows].sort((a, b) => (a.order ?? 99) - (b.order ?? 99));
+    },
+    onData,
+    { intervalMs: SECONDARY_CATALOG_POLL_MS }
+  );
 }
 
 export async function saveJourneyScheduleEvent(
@@ -53,34 +56,72 @@ export async function saveJourneyScheduleEvent(
     updatedAt: new Date().toISOString(),
     updatedBy: actorName,
   };
-  await setDocument(JOURNEY_SCHEDULE_COLLECTION, payload.id, payload);
-  recordActivityLog({
-    adminId: actorName,
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لتعديل جدول الرحلة.');
+  }
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/content/journey-schedule'), {
+    method: 'POST',
+    headers,
+    timeoutMs: 10000,
+    body: JSON.stringify(payload),
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.error || 'تعذر حفظ حدث جدول الرحلة.');
+  }
+  const saved = (json?.event as JourneyScheduleEvent) || payload;
+  recordAuditEvent({
     adminName: actorName,
     category: 'إدارة الحجاج',
-    action: `تحديث جدول الرحلة: ${payload.title}`,
-    target: `${payload.date} (${payload.time})`,
+    action: `تحديث جدول الرحلة: ${saved.title}`,
+    target: `${saved.date} (${saved.time})`,
   }).catch(() => {});
-  return payload;
+  return saved;
 }
 
 export async function deleteJourneyScheduleEvent(eventId: string): Promise<void> {
-  await deleteDoc(doc(db, JOURNEY_SCHEDULE_COLLECTION, eventId));
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لحذف حدث جدول الرحلة.');
+  }
+  const resp = await fetchWithTimeout(
+    resolveApiUrl(`/api/content/journey-schedule/${encodeURIComponent(eventId)}`),
+    {
+      method: 'DELETE',
+      headers,
+      timeoutMs: 8000,
+    }
+  );
+  if (!resp.ok) {
+    const json = await resp.json().catch(() => ({}));
+    throw new Error(json?.error || 'تعذر حذف حدث جدول الرحلة.');
+  }
 }
 
 // ============================================================================
-// 2. Targeted Pilgrim Guide CRUD & Real-time Subscriptions
+// 2. Targeted Pilgrim Guide CRUD & Server-Polled Subscriptions
 // ============================================================================
 
 export function subscribeToPilgrimGuideItems(
   onData: (items: PilgrimGuideItem[]) => void
 ): () => void {
-  return subscribeToCollection<PilgrimGuideItem>(PILGRIM_GUIDE_COLLECTION, (rows) => {
-    const sorted = [...rows].sort(
-      (a, b) => Date.parse(b.updatedAt || b.createdAt || '') - Date.parse(a.updatedAt || a.createdAt || '')
-    );
-    onData(sorted);
-  });
+  return createServerPollingSubscription(
+    async () => {
+      const resp = await fetchWithTimeout(resolveApiUrl('/api/content/pilgrim-guides'), {
+        method: 'GET',
+        timeoutMs: 8000,
+      });
+      if (!resp.ok) return [];
+      const json = await resp.json().catch(() => ({}));
+      const rows = Array.isArray(json?.items) ? (json.items as PilgrimGuideItem[]) : [];
+      return [...rows].sort(
+        (a, b) => Date.parse(b.updatedAt || b.createdAt || '') - Date.parse(a.updatedAt || a.createdAt || '')
+      );
+    },
+    onData,
+    { intervalMs: SECONDARY_CATALOG_POLL_MS }
+  );
 }
 
 export async function savePilgrimGuideItem(
@@ -101,29 +142,53 @@ export async function savePilgrimGuideItem(
     updatedAt: new Date().toISOString(),
     updatedBy: actorName,
   };
-  await setDocument(PILGRIM_GUIDE_COLLECTION, payload.id, payload);
-  recordActivityLog({
-    adminId: actorName,
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لحفظ عناصر دليل الحاج.');
+  }
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/content/pilgrim-guides'), {
+    method: 'POST',
+    headers,
+    timeoutMs: 10000,
+    body: JSON.stringify(payload),
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.error || 'تعذر حفظ عنصر دليل الحاج.');
+  }
+  const saved = (json?.item as PilgrimGuideItem) || payload;
+  recordAuditEvent({
     adminName: actorName,
     category: 'الباقات والإعلانات',
-    action: `نشر/تحديث محتوى دليل الحاج: ${payload.title}`,
-    target: `الفئة: ${payload.category} | الجمهور: ${payload.targetAudienceType}`,
+    action: `نشر/تحديث محتوى دليل الحاج: ${saved.title}`,
+    target: `الفئة: ${saved.category} | الجمهور: ${saved.targetAudienceType}`,
   }).catch(() => {});
-  return payload;
+  return saved;
 }
 
 export async function deletePilgrimGuideItem(itemId: string): Promise<void> {
-  await deleteDoc(doc(db, PILGRIM_GUIDE_COLLECTION, itemId));
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لحذف عنصر دليل الحاج.');
+  }
+  const resp = await fetchWithTimeout(
+    resolveApiUrl(`/api/content/pilgrim-guides/${encodeURIComponent(itemId)}`),
+    {
+      method: 'DELETE',
+      headers,
+      timeoutMs: 8000,
+    }
+  );
+  if (!resp.ok) {
+    const json = await resp.json().catch(() => ({}));
+    throw new Error(json?.error || 'تعذر حذف عنصر دليل الحاج.');
+  }
 }
 
 // ============================================================================
-// 3. Automated Event-Driven Pilgrim Notifications (Strictly Isolated)
+// 3. Automated Event-Driven Pilgrim Notifications (Server-Mediated)
 // ============================================================================
 
-/**
- * Sends one or more automatic personal notifications directly to a specific pilgrim's
- * inbox (`pilgrim_notifications`) with unread tracking. Never visible to other pilgrims.
- */
 export async function dispatchAutomatedNotificationsForPilgrim(
   pilgrim: Pick<Pilgrim, 'id' | 'nationalId'>,
   drafts: AutoPilgrimNotificationDraft[]
@@ -132,38 +197,24 @@ export async function dispatchAutomatedNotificationsForPilgrim(
   if (!cleanNat || drafts.length === 0) return;
 
   try {
-    const nowIso = new Date().toISOString();
-    const batch = writeBatch(db);
-    for (let i = 0; i < drafts.length; i += 1) {
-      const d = drafts[i];
-      const notifId = `auto_${d.eventType}_${Date.now()}_${i}`;
-      const inboxId = `${notifId}_${cleanNat}`;
-      const ref = doc(db, 'pilgrim_notifications', inboxId);
-      batch.set(ref, {
-        id: inboxId,
-        notificationId: notifId,
-        pilgrimId: cleanNat,
-        title: d.title.slice(0, 200),
-        body: d.body.slice(0, 2000),
-        priority: d.priority,
-        eventType: d.eventType,
-        isRead: false,
-        createdAt: nowIso,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
+    const headers = await buildVerifiedAdminHeaders();
+    if (!headers.Authorization) return;
+    await fetchWithTimeout(resolveApiUrl('/api/content/portal-notifications/pilgrim'), {
+      method: 'POST',
+      headers,
+      timeoutMs: 8000,
+      body: JSON.stringify({
+        nationalId: cleanNat,
+        drafts,
+      }),
+    });
   } catch {
     // Non-blocking notification delivery
   }
 }
 
-/**
- * Broadcasts a public/targeted notification (e.g., new instructions or assembly schedule update)
- * strictly sanitized to ensure NO private pilgrim PII is ever leaked in shared announcements.
- */
 export async function dispatchAudiencePortalNotification(params: {
-  pilgrims: Pilgrim[];
+  pilgrims?: Pilgrim[];
   targetAudienceType: 'all' | 'transport' | 'package' | 'group';
   targetAudienceValue?: string;
   eventType: PilgrimNotificationEventType;
@@ -171,87 +222,93 @@ export async function dispatchAudiencePortalNotification(params: {
   body: string;
   priority: 'urgent' | 'high' | 'normal';
 }): Promise<number> {
+  const headers = await buildVerifiedAdminHeaders();
+  if (!headers.Authorization) {
+    throw new Error('يلزم تسجيل الدخول بجلسة موثقة لبث إشعارات البوابة.');
+  }
   const safeTitle = sanitizePublicBroadcastText(params.title).trim().slice(0, 200);
   const safeBody = sanitizePublicBroadcastText(params.body).trim().slice(0, 2000);
-  const recipients = params.pilgrims.filter(
-    (p) =>
-      !p.isDeleted &&
-      p.status !== 'محذوف' &&
-      p.status !== 'مرفوض' &&
-      p.status !== 'معتذر' &&
-      matchesPilgrimAudience(params.targetAudienceType, params.targetAudienceValue, p)
-  );
-  if (recipients.length === 0) return 0;
-
-  const nowIso = new Date().toISOString();
-  const notifGroupId = `portal_${params.eventType}_${Date.now()}`;
-  const BATCH_SIZE = 400;
-  for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
-    const chunk = recipients.slice(i, i + BATCH_SIZE);
-    const batch = writeBatch(db);
-    for (const p of chunk) {
-      const cleanNat = String(p.nationalId || '').trim();
-      if (!cleanNat) continue;
-      const inboxId = `${notifGroupId}_${cleanNat}`;
-      batch.set(doc(db, 'pilgrim_notifications', inboxId), {
-        id: inboxId,
-        notificationId: notifGroupId,
-        pilgrimId: cleanNat,
-        title: safeTitle,
-        body: safeBody,
-        priority: params.priority,
-        eventType: params.eventType,
-        isRead: false,
-        createdAt: nowIso,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
+  const resp = await fetchWithTimeout(resolveApiUrl('/api/content/portal-notifications/broadcast'), {
+    method: 'POST',
+    headers,
+    timeoutMs: 15000,
+    body: JSON.stringify({
+      targetAudienceType: params.targetAudienceType,
+      targetAudienceValue: params.targetAudienceValue,
+      eventType: params.eventType,
+      title: safeTitle,
+      body: safeBody,
+      priority: params.priority,
+    }),
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.error || 'تعذر بث التنبيه عبر الخادم.');
   }
-  return recipients.length;
+  return Number(json?.sentCount || 0);
 }
 
 // ============================================================================
-// 4. Isolated Subscriptions for Authenticated Pilgrim Portal
+// 4. Isolated Server Subscriptions for Authenticated Pilgrim Portal
 // ============================================================================
 
 export function subscribeToOwnPilgrimNotifications(
   nationalId: string,
-  onData: (items: PilgrimNotification[]) => void
+  onData: (items: PilgrimNotification[]) => void,
+  registrationReference?: string
 ): () => void {
   const cleanNat = String(nationalId || '').trim();
-  if (!cleanNat) {
+  const cleanRef = String(registrationReference || '').trim();
+  if (!cleanNat || !cleanRef) {
     onData([]);
     return () => {};
   }
-  const q = query(
-    collection(db, 'pilgrim_notifications'),
-    where('pilgrimId', '==', cleanNat)
-  );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const rows: PilgrimNotification[] = snap.docs.map((d) => ({
-        ...(d.data() as PilgrimNotification),
-        id: d.id,
-      }));
+  return createServerPollingSubscription(
+    async () => {
+      const resp = await fetchWithTimeout(resolveApiUrl('/api/pilgrim/portal/lookup'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        timeoutMs: 8000,
+        body: JSON.stringify({
+          nationalId: cleanNat,
+          registrationReference: cleanRef,
+        }),
+      });
+      if (!resp.ok) return [];
+      const json = await resp.json().catch(() => ({}));
+      const rows = Array.isArray(json?.notifications)
+        ? (json.notifications as PilgrimNotification[])
+        : [];
       rows.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
-      onData(rows);
+      return rows;
     },
-    () => {
-      onData([]);
-    }
+    onData,
+    { intervalMs: SECONDARY_CATALOG_POLL_MS }
   );
 }
 
 export async function fetchOwnPilgrimJourneyRecord(
-  pilgrimId: string
+  pilgrimId: string,
+  pilgrimCredentials?: { nationalId: string; registrationReference: string }
 ): Promise<PilgrimJourneyRecord | null> {
   const cleanId = String(pilgrimId || '').trim();
   if (!cleanId) return null;
   try {
-    const snap = await getDoc(doc(db, 'pilgrim_journey_records', cleanId));
-    return snap.exists() ? (snap.data() as PilgrimJourneyRecord) : null;
+    const headers: Record<string, string> = {};
+    if (pilgrimCredentials?.nationalId && pilgrimCredentials?.registrationReference) {
+      headers['X-Pilgrim-National-Id'] = pilgrimCredentials.nationalId.trim();
+      headers['X-Pilgrim-Reference'] = pilgrimCredentials.registrationReference.trim();
+    } else {
+      const adminHeaders = await buildVerifiedAdminHeaders();
+      Object.assign(headers, adminHeaders);
+    }
+    const resp = await fetchWithTimeout(
+      resolveApiUrl(`/api/pilgrim-journey/record/${encodeURIComponent(cleanId)}`),
+      { method: 'GET', headers, timeoutMs: 8000 }
+    );
+    if (!resp.ok) return null;
+    const json = await resp.json().catch(() => ({}));
+    return (json?.record as PilgrimJourneyRecord) || null;
   } catch {
     return null;
   }

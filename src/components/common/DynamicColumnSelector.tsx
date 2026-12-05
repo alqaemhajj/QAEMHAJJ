@@ -15,7 +15,10 @@ import {
   PilgrimEducationalProgress,
   ReligiousGuide,
 } from '../../types/religiousGuidance';
-import { subscribeToCollection } from '../../lib/db';
+import { createServerPollingSubscription, SECONDARY_CATALOG_POLL_MS } from '../../lib/adminApiClient';
+import { resolveApiUrl } from '../../lib/apiClient';
+import { buildVerifiedAdminHeaders } from '../../lib/governanceDb';
+import { fetchWithTimeout } from '../../utils/safeFetch';
 import { safeStorage } from '../../utils/safeStorage';
 import {
   getPilgrimDisplayName,
@@ -176,19 +179,56 @@ export function useMutawwifAndGuideLookup() {
   });
 
   useEffect(() => {
-    const unsubProgress = subscribeToCollection<PilgrimEducationalProgress>(
-      'religious_pilgrim_progress',
+    const unsubProgress = createServerPollingSubscription<PilgrimEducationalProgress[]>(
+      async () => {
+        const headers = await buildVerifiedAdminHeaders();
+        if (!headers.Authorization) return [];
+        const resp = await fetchWithTimeout(resolveApiUrl('/api/role-workspace/educational-progress'), {
+          method: 'GET',
+          headers,
+          timeoutMs: 8000,
+        });
+        if (resp.status === 401) {
+          const err: any = new Error('Unauthorized');
+          err.status = 401;
+          throw err;
+        }
+        if (!resp.ok) return [];
+        const json = await resp.json().catch(() => ({}));
+        return Array.isArray(json?.items) ? (json.items as PilgrimEducationalProgress[]) : [];
+      },
       (docs) => {
         if (Array.isArray(docs) && docs.length > 0) {
           setProgressRecords(docs);
         }
-      }
+      },
+      { intervalMs: SECONDARY_CATALOG_POLL_MS }
     );
-    const unsubGuides = subscribeToCollection<ReligiousGuide>('religious_guides', (docs) => {
-      if (Array.isArray(docs) && docs.length > 0) {
-        setGuides(docs);
-      }
-    });
+    const unsubGuides = createServerPollingSubscription<ReligiousGuide[]>(
+      async () => {
+        const headers = await buildVerifiedAdminHeaders();
+        if (!headers.Authorization) return [];
+        const resp = await fetchWithTimeout(resolveApiUrl('/api/role-workspace/religious-guides'), {
+          method: 'GET',
+          headers,
+          timeoutMs: 8000,
+        });
+        if (resp.status === 401) {
+          const err: any = new Error('Unauthorized');
+          err.status = 401;
+          throw err;
+        }
+        if (!resp.ok) return [];
+        const json = await resp.json().catch(() => ({}));
+        return Array.isArray(json?.items) ? (json.items as ReligiousGuide[]) : [];
+      },
+      (docs) => {
+        if (Array.isArray(docs) && docs.length > 0) {
+          setGuides(docs);
+        }
+      },
+      { intervalMs: SECONDARY_CATALOG_POLL_MS }
+    );
     return () => {
       if (typeof unsubProgress === 'function') unsubProgress();
       if (typeof unsubGuides === 'function') unsubGuides();

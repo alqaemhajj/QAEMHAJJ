@@ -1,18 +1,23 @@
-import { getDocuments, recordActivityLog, updateDocument } from '../lib/db';
+import { getAdminAuthHeaders } from '../lib/adminApiClient';
+import { resolveApiUrl, SERVER_API_REQUIRED_ERROR } from '../lib/apiClient';
 import { AdminUser, TrustedDevice } from '../types';
 import { safeStorage } from './safeStorage';
 import {
+  computeDeviceFingerprint,
   detectDeviceEnvironment,
-  TRUSTED_DEVICES_COLLECTION,
-  verifyCurrentDeviceTrust,
+  getLocalTrustedToken,
 } from './trustedDevices';
 
 /**
  * WebAuthn / Biometric Authentication (Platform Authenticator Opt-In)
  *
- * Uses the standard W3C Web Authentication API (`navigator.credentials.create` and
- * `navigator.credentials.get`) bound strictly to a verified Trusted Device record in Firestore.
- * Supports Touch ID, Face ID, Windows Hello, and Android Fingerprint/Biometrics.
+ * Security model:
+ * - Enrollment binds only the WebAuthn Credential ID + optional public key (SPKI) on the server
+ *   strictly to an active Trusted Device owned by the authenticated staff member.
+ * - Quick Login requests a single-use cryptographic challenge from `/api/auth/staff/biometric/challenge`,
+ *   executes `navigator.credentials.get` locally in the browser, and sends the assertion to
+ *   `/api/auth/staff/biometric/verify` which verifies live account & device state, consumes the
+ *   challenge atomically, and issues a real signed staff session token (`qaem_sess_*`).
  */
 
 const BIOMETRIC_BINDING_KEY = 'qaem_biometric_device_binding_v1';
@@ -65,7 +70,6 @@ function getSafeRpId(): string | undefined {
   if (typeof window === 'undefined') return undefined;
   const host = (window.location.hostname || '').trim().toLowerCase();
   if (!host || host === '0.0.0.0') return undefined;
-  // IPv4/IPv6 addresses cannot be passed as WebAuthn rp.id; omit to let browser derive origin
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
     return undefined;
   }
@@ -81,10 +85,6 @@ function detectCrossOriginIframe(): boolean {
   }
 }
 
-/**
- * Checks whether the current browser & device supports WebAuthn platform biometrics
- * (Touch ID, Face ID, Windows Hello, Android Fingerprint).
- */
 export async function checkBiometricSupport(): Promise<BiometricSupportStatus> {
   if (typeof window === 'undefined' || !window.isSecureContext) {
     return {
@@ -132,9 +132,6 @@ export async function checkBiometricSupport(): Promise<BiometricSupportStatus> {
   };
 }
 
-/**
- * Reads all local biometric bindings saved on this browser (supports multiple staff on shared workstation).
- */
 export function getLocalBiometricBindings(): LocalBiometricBinding[] {
   const raw = safeStorage.getJSON<unknown>(BIOMETRIC_BINDING_KEY, []);
   if (!Array.isArray(raw)) return [];
@@ -164,8 +161,8 @@ export function removeLocalBiometricBinding(userId: string, deviceId?: string): 
 }
 
 /**
- * Registers a platform biometric credential (WebAuthn `navigator.credentials.create`)
- * and binds its Credential ID & public key strictly to the user's verified Trusted Device in Firestore.
+ * Registers a platform biometric credential (`navigator.credentials.create`) and saves ONLY
+ * the credential ID & public key on the server via `/api/auth/staff/biometric/register`.
  */
 export async function enrollDeviceBiometric(params: {
   user: AdminUser;
@@ -175,6 +172,11 @@ export async function enrollDeviceBiometric(params: {
   const support = await checkBiometricSupport();
   if (!support.supported) {
     throw new Error(support.reasonAr || 'المتصفح لا يدعم تسجيل البصمة الحيوية.');
+  }
+
+  const headers = await getAdminAuthHeaders();
+  if (!headers.Authorization) {
+    throw new Error('انتهت الجلسة الإدارية. يرجى تسجيل الدخول مجدداً.');
   }
 
   const cleanEmail = (user.email || user.username || 'staff@alqaemhajj.com').trim().toLowerCase();
@@ -215,7 +217,7 @@ export async function enrollDeviceBiometric(params: {
     if (errName === 'NotAllowedError') {
       if (support.inCrossOriginIframe || errMsg.toLowerCase().includes('publickey-credentials')) {
         throw new Error(
-          'نافذة المعاينة المضمنة (iframe) تقيّد الوصول المباشر لمستشعر البصمة. افتح البوابة في تبويب مستقل أو على رابط النشر الرسمي (qaemhajj.pages.dev) لتسجيل البصمة.'
+          'نافذة المعاينة المضمنة (iframe) تقيّد الوصول المباشر لمستشعر البصمة. افتح البوابة في تبويب مستقل لتسجيل البصمة.'
         );
       }
       throw new Error('تم إلغاء عملية تسجيل البصمة أو انتهت المهلة. يرجى المحاولة مرة أخرى.');
@@ -248,10 +250,9 @@ export async function enrollDeviceBiometric(params: {
       publicKeySpki = bufferToBase64Url(spkiBuf);
     }
   } catch {
-    // Some browsers omit getPublicKey(); credentialId remains the primary verified handle
+    // Some browsers omit getPublicKey(); credentialId remains verified
   }
 
-  const nowIso = new Date().toISOString();
   const env = detectDeviceEnvironment();
   const biometricLabel =
     env.osName === 'iPhone' || env.osName === 'iPad'
@@ -264,31 +265,33 @@ export async function enrollDeviceBiometric(params: {
       ? 'بصمة جهاز Android'
       : 'البصمة الحيوية للجهاز';
 
-  const updatedDevice: TrustedDevice = {
+  const res = await fetch(resolveApiUrl('/api/auth/staff/biometric/register'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      deviceId: trustedDevice.id,
+      credentialId,
+      ...(publicKeySpki ? { publicKeySpki } : {}),
+      biometricLabel,
+    }),
+  }).catch(() => null);
+
+  if (!res) {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  if (!res.ok) {
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'تعذر حفظ بيانات البصمة على الخادم.');
+  }
+
+  const json = (await res.json()) as { device: TrustedDevice };
+  const updatedDevice = json.device || {
     ...trustedDevice,
     biometricEnabled: true,
     biometricCredentialId: credentialId,
-    ...(publicKeySpki ? { biometricPublicKeySpki: publicKeySpki } : {}),
-    biometricEnabledAt: nowIso,
     biometricLabel,
-    lastUsedAt: nowIso,
   };
 
-  await updateDocument(
-    TRUSTED_DEVICES_COLLECTION,
-    trustedDevice.id,
-    {
-      biometricEnabled: true,
-      biometricCredentialId: credentialId,
-      ...(publicKeySpki ? { biometricPublicKeySpki: publicKeySpki } : {}),
-      biometricEnabledAt: nowIso,
-      biometricLabel,
-      lastUsedAt: nowIso,
-    },
-    { forceWrite: true }
-  );
-
-  // Store local pointer for quick biometric login button on this exact trusted device
   const existingBindings = getLocalBiometricBindings().filter((b) => b.userId !== user.id);
   saveLocalBiometricBindings([
     {
@@ -299,123 +302,110 @@ export async function enrollDeviceBiometric(params: {
       deviceId: trustedDevice.id,
       credentialId,
       deviceName: trustedDevice.deviceName,
-      enabledAt: nowIso,
+      enabledAt: updatedDevice.biometricEnabledAt || new Date().toISOString(),
     },
     ...existingBindings,
   ]);
-
-  await recordActivityLog({
-    adminId: user.id,
-    adminName: user.fullName,
-    username: cleanEmail,
-    userRole: user.role,
-    category: 'الأمان والمصادقة',
-    severity: 'info',
-    action: `تفعيل الدخول السريع بالبصمة الحيوية (${biometricLabel}) على الجهاز الموثوق`,
-    target: `المستخدم: ${user.fullName} — الجهاز: ${trustedDevice.deviceName}`,
-    details: 'تم ربط مفتاح WebAuthn العام بالجهاز الموثوق بنجاح.',
-  });
 
   return { credentialId, updatedDevice };
 }
 
 /**
- * Disables biometric login on a specific trusted device without revoking device trust.
+ * Disables biometric login on a specific trusted device via Server API.
  */
 export async function disableDeviceBiometric(
   user: AdminUser,
   trustedDevice: TrustedDevice
 ): Promise<TrustedDevice> {
-  const cleanEmail = (user.email || user.username || '').trim().toLowerCase();
-  const updatedDevice: TrustedDevice = {
-    ...trustedDevice,
-    biometricEnabled: false,
-    biometricCredentialId: '',
-    biometricPublicKeySpki: '',
-  };
+  const headers = await getAdminAuthHeaders();
+  if (!headers.Authorization || typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
 
-  await updateDocument(
-    TRUSTED_DEVICES_COLLECTION,
-    trustedDevice.id,
-    {
+  const res = await fetch(resolveApiUrl('/api/auth/staff/biometric/disable'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ deviceId: trustedDevice.id }),
+  }).catch(() => null);
+
+  if (!res) {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  if (!res.ok) {
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'تعذر إيقاف البصمة على الخادم.');
+  }
+
+  const json = (await res.json()) as { device?: TrustedDevice };
+  removeLocalBiometricBinding(user.id, trustedDevice.id);
+
+  return (
+    json.device || {
+      ...trustedDevice,
       biometricEnabled: false,
       biometricCredentialId: '',
       biometricPublicKeySpki: '',
-    },
-    { forceWrite: true }
+    }
   );
-
-  removeLocalBiometricBinding(user.id, trustedDevice.id);
-
-  await recordActivityLog({
-    adminId: user.id,
-    adminName: user.fullName,
-    username: cleanEmail,
-    userRole: user.role,
-    category: 'الأمان والمصادقة',
-    severity: 'info',
-    action: `إيقاف الدخول بالبصمة الحيوية على الجهاز (${trustedDevice.deviceName})`,
-    target: `المستخدم: ${user.fullName} (${cleanEmail})`,
-  });
-
-  return updatedDevice;
 }
 
 /**
- * Authenticates a user on the Login Gate using their bound platform Biometric (WebAuthn Assertion).
- * Verifies:
- * 1. Fresh WebAuthn cryptographic assertion with User-Verified (UV) flag.
- * 2. Live Firestore check that the user account is active (not suspended, no pending temp password).
- * 3. Live Firestore check that this exact device is still a valid, non-revoked Trusted Device with
- *    matching `deviceTokenHash`, `deviceFingerprint`, AND `biometricCredentialId`.
+ * Authenticates a user on the Login Gate using server-issued single-use WebAuthn challenges:
+ * 1. Requests a single-use challenge from `POST /api/auth/staff/biometric/challenge` (verifies device trust & active status).
+ * 2. Executes `navigator.credentials.get` locally with the server challenge.
+ * 3. Submits the assertion to `POST /api/auth/staff/biometric/verify` which verifies challenge, flags, SPKI signature & issues a real `qaem_sess_*` token.
  */
 export async function verifyBiometricQuickLogin(
   binding: LocalBiometricBinding
-): Promise<{ user: AdminUser; device: TrustedDevice }> {
+): Promise<{ user: AdminUser; device: TrustedDevice; token: string }> {
   const support = await checkBiometricSupport();
   if (!support.supported) {
     throw new Error(support.reasonAr || 'المصادقة بالبصمة غير مدعومة على هذا المتصفح.');
   }
 
-  // Step 1: Verify live cloud trust BEFORE prompting biometric (fail fast if revoked by admin!)
-  const liveTrusted = await verifyCurrentDeviceTrust(binding.userId);
-  if (
-    !liveTrusted ||
-    liveTrusted.id !== binding.deviceId ||
-    !liveTrusted.biometricEnabled ||
-    liveTrusted.biometricCredentialId !== binding.credentialId
-  ) {
+  const rawDeviceToken = getLocalTrustedToken(binding.userId);
+  if (!rawDeviceToken || rawDeviceToken.length < 32) {
     removeLocalBiometricBinding(binding.userId);
     throw new Error(
-      'تم إلغاء توثيق هذا الجهاز أو تعطيل البصمة عليه. يرجى تسجيل الدخول بالطريقة الاعتيادية وإعادة التوثيق.'
+      'تم مسح رمز الجهاز الموثوق من هذا المتصفح. يرجى تسجيل الدخول بالطريقة الاعتيادية وإعادة التوثيق.'
     );
   }
 
-  // Step 2: Live account status check (ensure not suspended / forced password change)
-  const freshAdmins = await getDocuments<AdminUser>('adminUsers', { bypassCache: true });
-  const liveUser = freshAdmins.find((u) => u.id === binding.userId);
-  if (!liveUser) {
-    removeLocalBiometricBinding(binding.userId);
-    throw new Error('لم يعد هذا الحساب موجوداً في النظام.');
+  const deviceFingerprint = await computeDeviceFingerprint();
+
+  const challengeRes = await fetch(resolveApiUrl('/api/auth/staff/biometric/challenge'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      userId: binding.userId,
+      deviceId: binding.deviceId,
+      credentialId: binding.credentialId,
+      deviceToken: rawDeviceToken,
+      deviceFingerprint,
+    }),
+  }).catch(() => null);
+
+  if (!challengeRes) {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
   }
-  if (liveUser.status === 'suspended') {
-    removeLocalBiometricBinding(binding.userId);
-    throw new Error('عذراً، تم إيقاف وتجميد هذا الحساب من قِبل المالك الرئيسي للنظام.');
-  }
-  if (liveUser.mustChangePassword) {
-    throw new Error('يتطلب هذا الحساب تغيير كلمة المرور أولاً عبر نموذج البريد وكلمة المرور.');
+  const challengeJson = (await challengeRes.json().catch(() => ({}))) as {
+    error?: string;
+    challengeId?: string;
+    challengeB64?: string;
+  };
+  if (!challengeRes.ok || !challengeJson.challengeId || !challengeJson.challengeB64) {
+    if (challengeRes.status === 403 || challengeRes.status === 404) {
+      removeLocalBiometricBinding(binding.userId);
+    }
+    throw new Error(challengeJson.error || 'تعذر التحقق من صلاحية البصمة لهذا الجهاز.');
   }
 
-  // Step 3: Challenge platform authenticator via WebAuthn `navigator.credentials.get`
-  const challenge = generateChallengeBytes(32);
-  const expectedChallengeB64 = bufferToBase64Url(challenge);
   const rpId = getSafeRpId();
-
   let assertion: Credential | null = null;
   try {
     assertion = await navigator.credentials.get({
       publicKey: {
-        challenge: challenge as unknown as BufferSource,
+        challenge: base64UrlToUint8Array(challengeJson.challengeB64) as unknown as BufferSource,
         allowCredentials: [
           {
             id: base64UrlToUint8Array(binding.credentialId) as unknown as BufferSource,
@@ -429,8 +419,7 @@ export async function verifyBiometricQuickLogin(
       },
     });
   } catch (err: any) {
-    const errName = err?.name || '';
-    if (errName === 'NotAllowedError') {
+    if (err?.name === 'NotAllowedError') {
       throw new Error('تم إلغاء التحقق بالبصمة أو تعذر قراءتها. يمكنك المحاولة مجدداً أو الدخول بكلمة المرور.');
     }
     throw new Error('تعذر التحقق بالبصمة على هذا الجهاز. يرجى الدخول بالطريقة الاعتيادية.');
@@ -442,55 +431,41 @@ export async function verifyBiometricQuickLogin(
 
   const pkAssertion = assertion as PublicKeyCredential;
   const resp = pkAssertion.response as AuthenticatorAssertionResponse;
-
-  // Verify credential ID match
   const returnedId = pkAssertion.id || bufferToBase64Url(pkAssertion.rawId);
-  if (returnedId !== binding.credentialId) {
-    throw new Error('مفتاح البصمة لا يطابق الجهاز الموثوق المسجل.');
-  }
 
-  // Verify clientDataJSON challenge & type
-  const clientDataText = new TextDecoder().decode(resp.clientDataJSON);
-  const clientData = JSON.parse(clientDataText) as {
-    type?: string;
-    challenge?: string;
-    origin?: string;
+  const verifyRes = await fetch(resolveApiUrl('/api/auth/staff/biometric/verify'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      challengeId: challengeJson.challengeId,
+      credentialId: returnedId,
+      clientDataJSON: bufferToBase64Url(resp.clientDataJSON),
+      authenticatorData: bufferToBase64Url(resp.authenticatorData),
+      signature: resp.signature ? bufferToBase64Url(resp.signature) : '',
+      deviceToken: rawDeviceToken,
+      deviceFingerprint,
+    }),
+  }).catch(() => null);
+
+  if (!verifyRes) {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  const verifyJson = (await verifyRes.json().catch(() => ({}))) as {
+    error?: string;
+    token?: string;
+    user?: AdminUser;
+    device?: TrustedDevice;
   };
-  if (clientData.type !== 'webauthn.get' || clientData.challenge !== expectedChallengeB64) {
-    throw new Error('فشل التحقق التشفيري من تحدي المصادقة الحيوية.');
+  if (!verifyRes.ok || !verifyJson.token || !verifyJson.user || !verifyJson.device) {
+    if (verifyRes.status === 403) {
+      removeLocalBiometricBinding(binding.userId);
+    }
+    throw new Error(verifyJson.error || 'فشل التحقق الخادمي من المصادقة الحيوية.');
   }
-
-  // Verify AuthenticatorData flags: bit 0 = UP (User Present), bit 2 = UV (User Verified)
-  const authDataBytes = new Uint8Array(resp.authenticatorData);
-  const flags = authDataBytes.length >= 33 ? authDataBytes[32] : 0;
-  const userPresent = (flags & 0x01) !== 0;
-  const userVerified = (flags & 0x04) !== 0;
-  if (!userPresent || !userVerified) {
-    throw new Error('لم يؤكد الجهاز التحقق الحيوي من هوية المستخدم.');
-  }
-
-  // Update timestamps & record Audit Log
-  const nowIso = new Date().toISOString();
-  const cleanEmail = (liveUser.email || liveUser.username || '').trim().toLowerCase();
-  await Promise.all([
-    updateDocument('adminUsers', liveUser.id, { lastLoginAt: nowIso }, { forceWrite: true }).catch(() => {}),
-    updateDocument(TRUSTED_DEVICES_COLLECTION, liveTrusted.id, { lastUsedAt: nowIso }, { forceWrite: true }).catch(() => {}),
-  ]);
-
-  await recordActivityLog({
-    adminId: liveUser.id,
-    adminName: liveUser.fullName,
-    username: cleanEmail,
-    userRole: liveUser.role,
-    category: 'تسجيل دخول / خروج',
-    severity: 'info',
-    action: `تسجيل دخول سريع بالبصمة الحيوية من جهاز موثوق (${liveTrusted.deviceName})`,
-    target: `المستخدم: ${liveUser.fullName} (${cleanEmail})`,
-    details: `تم التحقق من البصمة عبر WebAuthn ومطابقة رمز الجهاز الموثوق.`,
-  });
 
   return {
-    user: { ...liveUser, lastLoginAt: nowIso },
-    device: { ...liveTrusted, lastUsedAt: nowIso },
+    user: verifyJson.user,
+    device: verifyJson.device,
+    token: verifyJson.token,
   };
 }

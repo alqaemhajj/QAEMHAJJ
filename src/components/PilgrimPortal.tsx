@@ -38,16 +38,20 @@ import type {
   JourneyScheduleEvent,
   PilgrimGuideItem,
 } from '../types/pilgrimPortalExperience';
+import { submitPilgrimFeedbackApi } from '../lib/adminApiClient';
 import {
-  getDocument,
-  queryDocuments,
-  recordActivityLog,
-  updateDocument,
-} from '../lib/db';
+  resolveApiUrl,
+  SERVER_API_REQUIRED_ERROR,
+} from '../lib/apiClient';
 import { PaymentReceiptModal } from './PaymentReceiptModal';
 import { PilgrimManasikTracker } from './PilgrimManasikTracker';
 import { PilgrimDigitalCard } from './pilgrim/PilgrimDigitalCard';
+import { PilgrimConfirmationCard } from './pilgrim/PilgrimConfirmationCard';
 import { PilgrimJourneySections } from './pilgrim/PilgrimJourneySections';
+import {
+  evaluatePilgrimConfirmationCardEligibility,
+  verifyConfirmationCardQueryParams,
+} from '../utils/pilgrimConfirmationCard';
 import {
   PilgrimGuideView,
   PilgrimHelpContactView,
@@ -76,9 +80,7 @@ import {
   verifyPilgrimRecordAccess,
 } from '../utils/pilgrimPortalEngine';
 import {
-  fetchOwnPilgrimJourneyRecord,
   subscribeToJourneySchedule,
-  subscribeToOwnPilgrimNotifications,
   subscribeToPilgrimGuideItems,
 } from '../lib/pilgrimExperienceDb';
 
@@ -110,7 +112,22 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
   },
 }) => {
   const [nationalIdInput, setNationalIdInput] = useState('');
-  const [registrationRefInput, setRegistrationRefInput] = useState('');
+  const [registrationRefInput, setRegistrationRefInput] = useState(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      return (params.get('verify') || '').trim();
+    }
+    return '';
+  });
+  const [qrVerifyParams] = useState<{ verify: string; code: string } | null>(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const verify = (params.get('verify') || '').trim();
+      const code = (params.get('c') || '').trim();
+      if (verify) return { verify, code };
+    }
+    return null;
+  });
   const [verifiedSession, setVerifiedSession] = useState<{
     nationalId: string;
     registrationReference: string;
@@ -146,7 +163,36 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
       : null;
   }, [searchedPilgrim, initialPilgrims, verifiedSession]);
 
-  // Subscribe strictly to authenticated pilgrim's own data + portal schedule/guide
+  // Safe, non-PII verification summary when landing from the Confirmation Card QR link (?verify=...&c=...)
+  const [qrVerificationBanner, setQrVerificationBanner] = useState<ReturnType<
+    typeof verifyConfirmationCardQueryParams
+  > | null>(null);
+  const [serverHydratedPortal, setServerHydratedPortal] = useState(false);
+
+  useEffect(() => {
+    if (!qrVerifyParams) {
+      setQrVerificationBanner(null);
+      return;
+    }
+    let cancelled = false;
+    const qs = new URLSearchParams({
+      verify: qrVerifyParams.verify,
+      c: qrVerifyParams.code || '',
+    });
+    fetch(resolveApiUrl(`/api/pilgrim/portal/verify-card?${qs.toString()}`))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((summary) => {
+        if (!cancelled && summary && typeof summary === 'object') {
+          setQrVerificationBanner(summary);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [qrVerifyParams]);
+
+  // Subscribe to public schedule/guide items and run authenticated server polling (25s) while verifiedSession is active
   useEffect(() => {
     if (!activePilgrim) {
       setOwnNotifications([]);
@@ -155,32 +201,74 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
     }
 
     let mounted = true;
-    const unsubNotifs = subscribeToOwnPilgrimNotifications(
-      activePilgrim.nationalId,
-      (rows) => {
-        if (mounted) setOwnNotifications(rows);
-      }
-    );
     const unsubSchedule = subscribeToJourneySchedule((events) => {
-      if (mounted) setAllScheduleEvents(events);
+      if (mounted && events.length > 0) setAllScheduleEvents(events);
     });
     const unsubGuide = subscribeToPilgrimGuideItems((items) => {
-      if (mounted) setAllGuideItems(items);
+      if (mounted && items.length > 0) setAllGuideItems(items);
     });
 
-    fetchOwnPilgrimJourneyRecord(activePilgrim.id)
-      .then((rec) => {
-        if (mounted) setJourneyRecord(rec);
-      })
-      .catch(() => {});
+    const timer =
+      verifiedSession && typeof window !== 'undefined'
+        ? window.setInterval(async () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            try {
+              const resp = await fetch(resolveApiUrl('/api/pilgrim/portal/lookup'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  nationalId: verifiedSession.nationalId,
+                  registrationReference: verifiedSession.registrationReference,
+                }),
+              });
+              if (!mounted) return;
+              if (resp.status === 401) {
+                if (timer !== null) {
+                  window.clearInterval(timer);
+                }
+                setVerifiedSession(null);
+                setSearchedPilgrim(null);
+                setOwnNotifications([]);
+                setJourneyRecord(null);
+                return;
+              }
+              if (!resp.ok) return;
+              const payload = (await resp.json()) as {
+                ok?: boolean;
+                pilgrim?: Pilgrim;
+                journeyRecord?: PilgrimJourneyRecord | null;
+                notifications?: PilgrimNotification[];
+                scheduleEvents?: JourneyScheduleEvent[];
+                guideItems?: PilgrimGuideItem[];
+              };
+              if (payload?.ok && payload.pilgrim) {
+                setSearchedPilgrim(payload.pilgrim);
+                setJourneyRecord(payload.journeyRecord ?? null);
+                if (Array.isArray(payload.notifications)) {
+                  setOwnNotifications(payload.notifications);
+                }
+                if (Array.isArray(payload.scheduleEvents)) {
+                  setAllScheduleEvents(payload.scheduleEvents);
+                }
+                if (Array.isArray(payload.guideItems)) {
+                  setAllGuideItems(payload.guideItems);
+                }
+              }
+            } catch {
+              // Silent background poll skip on transient connectivity hiccup
+            }
+          }, 25000)
+        : null;
 
     return () => {
       mounted = false;
-      unsubNotifs();
       unsubSchedule();
       unsubGuide();
+      if (timer !== null && typeof window !== 'undefined') {
+        window.clearInterval(timer);
+      }
     };
-  }, [activePilgrim?.id, activePilgrim?.nationalId]);
+  }, [activePilgrim?.id, activePilgrim?.nationalId, verifiedSession]);
 
   const pilgrimPackage = useMemo(() => {
     if (!activePilgrim?.selectedPackage || packages.length === 0) return null;
@@ -295,41 +383,62 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
     setPortalTab('home');
 
     try {
-      let found = initialPilgrims.find((p) => {
-        const idMatches = p.nationalId.trim() === cleanId;
-        const pilgrimRef = (p.registrationReference || '').trim().toLowerCase();
-        return idMatches && pilgrimRef === cleanRef;
-      });
+      let found: Pilgrim | null = null;
+      let serverHydrated = false;
 
-      if (!found) {
+      if (typeof fetch === 'function') {
         try {
-          let docById = await getDocument<Pilgrim>('pilgrims', `${cleanId}_1448`);
-          if (!docById) {
-            docById = await getDocument<Pilgrim>('pilgrims', cleanId);
+          const resp = await fetch(resolveApiUrl('/api/pilgrim/portal/lookup'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              nationalId: cleanId,
+              registrationReference: cleanRef,
+            }),
+          });
+          if (resp.ok) {
+            const payload = (await resp.json()) as {
+              ok?: boolean;
+              pilgrim?: Pilgrim;
+              journeyRecord?: PilgrimJourneyRecord | null;
+              notifications?: PilgrimNotification[];
+              scheduleEvents?: JourneyScheduleEvent[];
+              guideItems?: PilgrimGuideItem[];
+            };
+            if (payload?.ok && payload.pilgrim) {
+              found = payload.pilgrim;
+              serverHydrated = true;
+              setServerHydratedPortal(true);
+              setJourneyRecord(payload.journeyRecord ?? null);
+              if (Array.isArray(payload.notifications)) {
+                setOwnNotifications(payload.notifications);
+              }
+              if (Array.isArray(payload.scheduleEvents)) {
+                setAllScheduleEvents(payload.scheduleEvents);
+              }
+              if (Array.isArray(payload.guideItems)) {
+                setAllGuideItems(payload.guideItems);
+              }
+            }
+          } else if (resp.status === 401 || resp.status === 429) {
+            // Explicit server rejection for invalid credentials or rate limit
+            const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
+            if (resp.status === 429 && errBody.error) {
+              setValidationError(errBody.error);
+            }
+            found = null;
+            serverHydrated = true;
           }
-          if (
-            docById &&
-            (docById.registrationReference || '').trim().toLowerCase() === cleanRef
-          ) {
-            found = docById;
-          }
-
-          if (!found) {
-            const results = await queryDocuments<Pilgrim>(
-              'pilgrims',
-              'nationalId',
-              '==',
-              cleanId
-            );
-            const matched = (results || []).find(
-              (p) =>
-                (p.registrationReference || '').trim().toLowerCase() === cleanRef
-            );
-            if (matched) found = matched;
-          }
-        } catch (dbErr) {
-          console.warn('Firestore dual-verification query fallback warning:', dbErr);
+        } catch {
+          // Handled below according to legacy fallback policy
         }
+      }
+
+      if (!serverHydrated) {
+        setValidationError(SERVER_API_REQUIRED_ERROR);
+        setVerifiedSession(null);
+        setSearchedPilgrim(null);
+        return;
       }
 
       if (found) {
@@ -338,16 +447,6 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
           registrationReference: found.registrationReference,
         });
         setSearchedPilgrim(found);
-        recordActivityLog({
-          adminId: found.nationalId,
-          adminName: resolvePilgrimFullName(found),
-          username: found.nationalId,
-          userRole: 'حاج مسجل (رحلتي مع قافلة القائم)',
-          category: 'بوابة الحاج والتسجيل',
-          action: 'دخول آمن إلى واجهة رحلتي مع قافلة القائم',
-          target: `رقم الملف: ${resolvePilgrimFileNumber(found)}`,
-          details: `حالة الحجز: ${found.status}`,
-        }).catch(() => {});
       } else {
         setVerifiedSession(null);
         setSearchedPilgrim(null);
@@ -367,6 +466,9 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
     setRegistrationRefInput('');
     setVerifiedSession(null);
     setSearchedPilgrim(null);
+    setOwnNotifications([]);
+    setJourneyRecord(null);
+    setServerHydratedPortal(false);
     setSearched(false);
     setValidationError('');
     setPortalTab('home');
@@ -399,15 +501,23 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
       { id: 'help', label: 'المساعدة', icon: Headphones },
     ];
 
-    const statusBadgeClass =
-      activePilgrim.status === 'مقبول ومؤكد' ||
-      activePilgrim.status === 'مكتمل الدفع' ||
-      activePilgrim.status === 'مكتمل' ||
-      activePilgrim.status === 'تم القبول'
-        ? 'bg-emerald-400/20 text-emerald-200 border border-emerald-400/40'
-        : activePilgrim.status === 'مرفوض'
-        ? 'bg-rose-400/20 text-rose-200 border border-rose-400/40'
-        : 'bg-amber-400/20 text-amber-200 border border-amber-400/40';
+    const confirmationEligibility =
+      evaluatePilgrimConfirmationCardEligibility(activePilgrim);
+
+    const statusBadgeClass = confirmationEligibility.isEligible
+      ? 'bg-emerald-400/20 text-emerald-200 border border-emerald-400/40'
+      : activePilgrim.status === 'مقبول ومؤكد' ||
+        activePilgrim.status === 'مكتمل الدفع' ||
+        activePilgrim.status === 'مكتمل' ||
+        activePilgrim.status === 'تم القبول'
+      ? 'bg-emerald-400/20 text-emerald-200 border border-emerald-400/40'
+      : activePilgrim.status === 'مرفوض'
+      ? 'bg-rose-400/20 text-rose-200 border border-rose-400/40'
+      : 'bg-amber-400/20 text-amber-200 border border-amber-400/40';
+
+    const headerStatusLabel = confirmationEligibility.isEligible
+      ? 'تم الاعتماد'
+      : activePilgrim.status;
 
     return (
       <div
@@ -444,7 +554,7 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
 
             <div className="flex items-center gap-2 flex-wrap">
               <span className={`px-3.5 py-1.5 rounded-xl text-xs font-black ${statusBadgeClass}`}>
-                {activePilgrim.status}
+                {headerStatusLabel}
               </span>
               <button
                 type="button"
@@ -604,6 +714,13 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
               </button>
             </div>
 
+            {/* Official 4x6 Landscape Pilgrim Trip Confirmation Card (Appears after Admin Approval & Payment Completion) */}
+            <PilgrimConfirmationCard
+              pilgrim={activePilgrim}
+              campaignSettings={campaignSettings}
+              scheduleEvents={pilgrimSchedule}
+            />
+
             {/* Electronic Pilgrim Card with Secure Opaque QR, Print & PDF */}
             <PilgrimDigitalCard pilgrim={activePilgrim} />
 
@@ -638,6 +755,12 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
               pilgrim={activePilgrim}
               notifications={ownNotifications}
               updatesFeed={updatesFeed}
+              onNotificationsRead={(inboxIds, readAt) => {
+                const idSet = new Set(inboxIds);
+                setOwnNotifications((prev) =>
+                  prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true, readAt } : n))
+                );
+              }}
             />
             <WhatsAppNotificationSection
               pilgrim={activePilgrim}
@@ -693,6 +816,7 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
               <FeedbackForm
                 pilgrimId={activePilgrim.nationalId}
                 pilgrimName={fullName}
+                registrationReference={activePilgrim.registrationReference}
               />
             </section>
           </div>
@@ -792,6 +916,40 @@ export const PilgrimPortal: React.FC<PilgrimPortalProps> = ({
             <span>تحقق ثنائي آمن وعزل تام لبيانات كل حاج</span>
           </div>
         </div>
+
+        {/* Non-PII QR Verification Banner when opened via Confirmation Card QR link */}
+        {qrVerificationBanner && (
+          <div
+            className={`mb-6 rounded-2xl p-4 border text-xs space-y-1 ${
+              qrVerificationBanner.matched && qrVerificationBanner.isApproved
+                ? 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-300 dark:border-emerald-500/35 text-emerald-900 dark:text-emerald-200'
+                : qrVerificationBanner.matched
+                ? 'bg-amber-50 dark:bg-amber-500/10 border-amber-300 dark:border-amber-500/35 text-amber-900 dark:text-amber-200'
+                : 'bg-rose-50 dark:bg-rose-500/10 border-rose-300 dark:border-rose-500/35 text-rose-900 dark:text-rose-200'
+            }`}
+          >
+            <div className="flex items-center gap-2 font-black">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>
+                {qrVerificationBanner.matched && qrVerificationBanner.isApproved
+                  ? 'بطاقة تأكيد معتمدة من إدارة قافلة القائم — حالة الطلب: تم الاعتماد'
+                  : qrVerificationBanner.matched
+                  ? 'رقم الحجز مسجل في قافلة القائم وبانتظار استكمال الاعتماد والسداد'
+                  : 'تعذر التحقق من رمز البطاقة المدخل'}
+              </span>
+            </div>
+            {qrVerificationBanner.matched && (
+              <p className="opacity-90 leading-relaxed">
+                رقم الحجز:{' '}
+                <strong className="font-mono tabular-nums" dir="ltr">
+                  {qrVerificationBanner.bookingNumber}
+                </strong>{' '}
+                · الباقة: <strong>{qrVerificationBanner.packageName}</strong> · موسم{' '}
+                {qrVerificationBanner.seasonYear}هـ. لعرض التفاصيل الكاملة أدخل رقم الهوية الوطنية أدناه.
+              </p>
+            )}
+          </div>
+        )}
 
         <form
           onSubmit={handleSearch}
@@ -960,26 +1118,36 @@ const WhatsAppNotificationSection: React.FC<{
     setSaveSuccess(false);
 
     try {
-      // Strictly enforce read-only guard on administrative fields
+      // Strictly enforce read-only guard on administrative fields via server self-update API
       const safePatch = filterPilgrimSelfEditablePatch({
         whatsappNotificationsEnabled: enabled,
         whatsappNotificationMobile: mobileNumber.trim(),
         whatsappNotificationTopics: selectedTopics,
       });
 
-      await updateDocument('pilgrims', pilgrim.id || pilgrim.nationalId, safePatch);
+      const apiRes = await fetch(resolveApiUrl('/api/pilgrim/portal/self-update'), {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Pilgrim-National-Id': pilgrim.nationalId.trim(),
+          'X-Pilgrim-Reference': (pilgrim.registrationReference || '').trim(),
+        },
+        body: JSON.stringify({ patch: safePatch }),
+      }).catch(() => null);
 
-      if (onUpdatePilgrim) {
-        onUpdatePilgrim({
-          ...pilgrim,
-          ...safePatch,
-        });
+      if (apiRes?.ok) {
+        const json = (await apiRes.json()) as { pilgrim?: Pilgrim };
+        if (onUpdatePilgrim) {
+          onUpdatePilgrim(json.pilgrim || { ...pilgrim, ...safePatch });
+        }
+      } else {
+        throw new Error(SERVER_API_REQUIRED_ERROR);
       }
 
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 4000);
-    } catch {
-      setSaveError('حدث خطأ أثناء حفظ التفضيلات. يرجى المحاولة لاحقاً.');
+    } catch (err: any) {
+      setSaveError(err?.message || 'حدث خطأ أثناء حفظ التفضيلات. يرجى المحاولة لاحقاً.');
     } finally {
       setIsSaving(false);
     }
@@ -1128,9 +1296,14 @@ const WhatsAppNotificationSection: React.FC<{
   );
 };
 
-const FeedbackForm: React.FC<{ pilgrimId: string; pilgrimName: string }> = ({
+const FeedbackForm: React.FC<{
+  pilgrimId: string;
+  pilgrimName: string;
+  registrationReference: string;
+}> = ({
   pilgrimId,
   pilgrimName,
+  registrationReference,
 }) => {
   const [rating, setRating] = useState(5);
   const [category, setCategory] = useState<string>('عام');
@@ -1144,32 +1317,18 @@ const FeedbackForm: React.FC<{ pilgrimId: string; pilgrimName: string }> = ({
     setSubmitting(true);
     setFeedbackError(null);
     try {
-      const { setDocument, recordActivityLog: logFeedbackActivity } = await import(
-        '../lib/db'
-      );
-      const id = `fb-${Date.now()}`;
-      await setDocument('feedback', id, {
-        id,
-        pilgrimId,
-        pilgrimName,
+      const combinedComment = category && category !== 'عام'
+        ? `[${category}] ${comment}`.trim()
+        : comment;
+      await submitPilgrimFeedbackApi({
+        nationalId: pilgrimId,
+        registrationReference,
         rating,
-        category,
-        comment,
-        createdAt: new Date().toISOString().split('T')[0],
-      });
-      await logFeedbackActivity({
-        adminId: pilgrimId,
-        adminName: pilgrimName || 'حاج مسجل',
-        username: pilgrimId,
-        userRole: 'حاج مسجل (تقييم)',
-        category: 'بوابة الحاج والتسجيل',
-        action: `إرسال تقييم (${rating} نجوم — ${category})`,
-        target: `${pilgrimName} (${pilgrimId})`,
-        details: comment || 'تقييم بدون تعليق نصي',
+        comment: combinedComment,
       });
       setSubmitted(true);
-    } catch {
-      setFeedbackError('حدث خطأ أثناء إرسال التقييم. يرجى المحاولة لاحقاً.');
+    } catch (err: any) {
+      setFeedbackError(err?.message || 'حدث خطأ أثناء إرسال التقييم. يرجى المحاولة لاحقاً.');
     } finally {
       setSubmitting(false);
     }

@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { AdminUser, TrustedDevice } from '../types';
-import { updateDocument } from '../lib/db';
+import { dismissNewDeviceAlertApi } from '../lib/adminApiClient';
 import { verifyPasswordSecure } from '../utils/pinAuth';
 import { normalizeOtpDigits, verifyTotpCode } from '../utils/totpAuth';
 import { isSuperAdminUser } from '../utils/rbac';
@@ -307,12 +307,7 @@ export const UserSecuritySettingsModal: React.FC<UserSecuritySettingsModalProps>
   const handleDismissAlert = async () => {
     if (!currentAdminUser.lastNewDeviceAlert) return;
     const updatedAlert = { ...currentAdminUser.lastNewDeviceAlert, dismissed: true };
-    await updateDocument(
-      'adminUsers',
-      currentAdminUser.id,
-      { lastNewDeviceAlert: updatedAlert },
-      { forceWrite: true }
-    ).catch(() => {});
+    await dismissNewDeviceAlertApi().catch(() => {});
     onUserUpdated?.({
       ...currentAdminUser,
       lastNewDeviceAlert: updatedAlert,

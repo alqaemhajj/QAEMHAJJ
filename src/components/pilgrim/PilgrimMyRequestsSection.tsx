@@ -122,7 +122,15 @@ export const PilgrimMyRequestsSection: React.FC<PilgrimMyRequestsSectionProps> =
         'image',
         undefined,
         campaignSettings?.cloudinaryConfig,
-        `crm_ticket_${pilgrim.nationalId}`
+        `crm_ticket_${pilgrim.nationalId}`,
+        undefined,
+        {
+          scope: 'crm_attachments',
+          pilgrimCredentials: {
+            nationalId: pilgrim.nationalId.trim(),
+            registrationReference: pilgrim.registrationReference.trim(),
+          },
+        }
       );
       if (uploaded?.refUrl && isSafeAttachmentUrl(uploaded.refUrl)) {
         setAttachmentUrl(uploaded.refUrl);
@@ -179,8 +187,12 @@ export const PilgrimMyRequestsSection: React.FC<PilgrimMyRequestsSectionProps> =
         config,
       });
 
-      await createCrmTicket(created);
-      setSelectedId(created.id);
+      const savedTicket = await createCrmTicket(created, {
+        nationalId: pilgrim.nationalId,
+        registrationReference: pilgrim.registrationReference,
+      });
+      setTickets((prev) => [savedTicket, ...prev.filter((t) => t.id !== savedTicket.id)]);
+      setSelectedId(savedTicket.id);
       setShowCreateForm(false);
       setSubject('');
       setDescription('');
@@ -188,10 +200,10 @@ export const PilgrimMyRequestsSection: React.FC<PilgrimMyRequestsSectionProps> =
       setAttachmentName('');
       notify(
         'success',
-        `تم استلام طلبك بنجاح! رقم المتابعة الخاص بك هو: ${created.ticketNumber}`
+        `تم استلام طلبك بنجاح! رقم المتابعة الخاص بك هو: ${savedTicket.ticketNumber}`
       );
-    } catch {
-      notify('error', 'تعذر إرسال الطلب، يرجى المحاولة مجدداً.');
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر إرسال الطلب، يرجى المحاولة مجدداً.');
     } finally {
       setSubmitting(false);
     }
@@ -202,17 +214,25 @@ export const PilgrimMyRequestsSection: React.FC<PilgrimMyRequestsSectionProps> =
     if (!selectedTicket || !replyText.trim()) return;
     setSendingReply(true);
     try {
-      await replyToCrmTicket(selectedTicket, {
-        senderType: 'pilgrim',
-        senderName: pilgrimFullName,
-        senderRole: 'الحاج',
-        body: replyText,
-        isInternalNote: false,
-      });
+      const updated = await replyToCrmTicket(
+        selectedTicket,
+        {
+          senderType: 'pilgrim',
+          senderName: pilgrimFullName,
+          senderRole: 'الحاج',
+          body: replyText,
+          isInternalNote: false,
+        },
+        {
+          nationalId: pilgrim.nationalId,
+          registrationReference: pilgrim.registrationReference,
+        }
+      );
+      setTickets((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
       setReplyText('');
       notify('success', 'تم إضافة توضيحك إلى سجل الطلب بنجاح.');
-    } catch {
-      notify('error', 'تعذر إرسال التوضيح.');
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر إرسال التوضيح.');
     } finally {
       setSendingReply(false);
     }
@@ -223,11 +243,16 @@ export const PilgrimMyRequestsSection: React.FC<PilgrimMyRequestsSectionProps> =
     if (!selectedTicket) return;
     setSavingRating(true);
     try {
-      await rateCrmTicketByPilgrim(selectedTicket, ratingVal, ratingComment);
+      const updated = await rateCrmTicketByPilgrim(selectedTicket, ratingVal, ratingComment, {
+        id: pilgrim.id,
+        nationalId: pilgrim.nationalId,
+        registrationReference: pilgrim.registrationReference,
+      });
+      setTickets((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
       setRatingComment('');
       notify('success', 'شكراً لك! تم حفظ تقييمك لجودة الخدمة.');
-    } catch {
-      notify('error', 'تعذر حفظ التقييم.');
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر حفظ التقييم.');
     } finally {
       setSavingRating(false);
     }

@@ -1,5 +1,3 @@
-import Tesseract from 'tesseract.js';
-
 export interface ScannedIdCardData {
   isValidIdCard: boolean;
   nationalId: string;
@@ -546,6 +544,7 @@ export async function runLocalTesseractOcr(
   onProgress?: (progressPct: number) => void
 ): Promise<Partial<ScannedIdCardData>> {
   const preparedUrl = await prepareImageForTesseract(imageDataUrl);
+  const { default: Tesseract } = await import('tesseract.js');
   const result = await Tesseract.recognize(preparedUrl, 'ara+eng', {
     logger: (m) => {
       if (m.status === 'recognizing text' && typeof m.progress === 'number' && onProgress) {

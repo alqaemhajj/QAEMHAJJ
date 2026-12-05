@@ -47,7 +47,13 @@ import {
   saveBackupScheduleConfig,
   subscribeToSystemBackups,
 } from '../../lib/governanceDb';
-import { subscribeToCollection } from '../../lib/db';
+import { subscribeToCrmTickets } from '../../lib/crmDb';
+import {
+  subscribeToOperationalBuses,
+  subscribeToOperationalFlights,
+  subscribeToOperationalGroups,
+  subscribeToOperationalHotels,
+} from '../../lib/operationsDb';
 
 interface GovernanceAndBackupWorkspaceProps {
   pilgrims: Pilgrim[];
@@ -101,19 +107,19 @@ export const GovernanceAndBackupWorkspace: React.FC<GovernanceAndBackupWorkspace
   useEffect(() => {
     const unsubs: Array<() => void> = [];
     if (!crmTicketsProp) {
-      unsubs.push(subscribeToCollection<CrmTicket>('crm_tickets', setLiveCrmTickets));
+      unsubs.push(subscribeToCrmTickets(setLiveCrmTickets));
     }
     if (!groupsProp) {
-      unsubs.push(subscribeToCollection<OperationalGroup>('operational_groups', setLiveGroups));
+      unsubs.push(subscribeToOperationalGroups(setLiveGroups));
     }
     if (!flightsProp) {
-      unsubs.push(subscribeToCollection<OperationalFlight>('operational_flights', setLiveFlights));
+      unsubs.push(subscribeToOperationalFlights(setLiveFlights));
     }
     if (!busesProp) {
-      unsubs.push(subscribeToCollection<OperationalBus>('operational_buses', setLiveBuses));
+      unsubs.push(subscribeToOperationalBuses(setLiveBuses));
     }
     if (!hotelsProp) {
-      unsubs.push(subscribeToCollection<OperationalHotel>('operational_hotels', setLiveHotels));
+      unsubs.push(subscribeToOperationalHotels(setLiveHotels));
     }
     return () => {
       unsubs.forEach((u) => {
@@ -147,10 +153,14 @@ export const GovernanceAndBackupWorkspace: React.FC<GovernanceAndBackupWorkspace
   const isBackupAuthorized = canManageBackups(currentAdminUser);
 
   useEffect(() => {
+    if (!isBackupAuthorized) {
+      setBackups([]);
+      return;
+    }
     const unsub = subscribeToSystemBackups(setBackups);
     void loadBackupScheduleConfig().then(setSchedule);
     return () => unsub();
-  }, []);
+  }, [isBackupAuthorized]);
 
   // Live non-destructive data integrity checks across all operational domains
   const integrityChecks = useMemo(() => {

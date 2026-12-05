@@ -23,6 +23,85 @@ import { db, auth } from './firebase';
 import { sanitizeDocumentMediaFields } from './mediaManager';
 import { safeSessionStorage, safeStorage } from '../utils/safeStorage';
 import { fetchWithTimeout } from '../utils/safeFetch';
+import { isLegacyDirectFirestoreFallbackAllowed } from './apiClient';
+
+/**
+ * Phase 6-B Default-Deny Browser Direct Firestore Guard
+ *
+ * Collections holding PII, staff credentials, tokens, financial records, CRM tickets,
+ * operations rosters, gifts, or notifications MUST NOT be read/written directly from
+ * the browser SDK by default — all access must pass through authenticated server APIs.
+ *
+ * Public read-only collections (`packages`, `announcements`, `settings/campaign`,
+ * `seasons`, `manasik_stages`, `advisor_knowledge`, `registration_forms`,
+ * `cultural_programs`, `religious_*`, `journey_schedule_events`, `pilgrim_guide_items`)
+ * remain readable directly by public visitors.
+ */
+export const SENSITIVE_BROWSER_COLLECTIONS = new Set<string>([
+  'pilgrims',
+  'adminUsers',
+  'staff_sessions',
+  'auth_lockouts',
+  'trusted_devices',
+  'crm_tickets',
+  'pilgrim_journey_records',
+  'operational_groups',
+  'operational_flights',
+  'operational_buses',
+  'operational_hotels',
+  'allocation_locks',
+  'gift_distributions',
+  'gift_communications',
+  'notifications',
+  'pilgrim_notifications',
+  'feedback',
+]);
+
+export const PUBLIC_READ_ONLY_COLLECTIONS = new Set<string>([
+  'packages',
+  'announcements',
+  'settings',
+  'seasons',
+  'manasik_stages',
+  'advisor_knowledge',
+  'registration_forms',
+  'cultural_programs',
+  'journey_schedule_events',
+  'pilgrim_guide_items',
+  'religious_guides',
+  'religious_programs',
+  'religious_lessons',
+  'religious_references',
+  'religious_fiqh_sections',
+]);
+
+export function isDirectBrowserAccessBlocked(
+  collectionPath: string,
+  operation: 'read' | 'write'
+): boolean {
+  if (typeof window === 'undefined') return false;
+  if (isLegacyDirectFirestoreFallbackAllowed()) return false;
+  const rootCollection = String(collectionPath || '').split('/')[0].trim();
+  if (!rootCollection) return false;
+  if (SENSITIVE_BROWSER_COLLECTIONS.has(rootCollection)) {
+    return true;
+  }
+  // Public collections may be read directly by visitors, but admin writes to core
+  // public config (`packages`, `announcements`, `settings/campaign`) should go via server API.
+  if (
+    operation === 'write' &&
+    (rootCollection === 'packages' || rootCollection === 'announcements')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function logBlockedDirectBrowserAccess(path: string, operation: OperationType) {
+  console.warn(
+    `[Security][Phase 6-B] Blocked direct browser Firestore ${operation} on sensitive path "${path}". Use authenticated /api/* endpoint instead.`
+  );
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -333,6 +412,10 @@ function normalizeDocData<T>(raw: Record<string, any>, id: string, collectionPat
 
 // Generic CRUD helpers with error handling, deduplication, diffing, version control & Base64 media stripping
 export async function getDocuments<T>(path: string, options?: { bypassCache?: boolean }): Promise<T[]> {
+  if (isDirectBrowserAccessBlocked(path, 'read')) {
+    logBlockedDirectBrowserAccess(path, OperationType.LIST);
+    return [];
+  }
   if (!options?.bypassCache) {
     const cached = collectionReadCache.get(path);
     if (cached && cached.expiresAt > Date.now()) {
@@ -364,6 +447,10 @@ export async function getDocuments<T>(path: string, options?: { bypassCache?: bo
 }
 
 export async function getDocument<T>(path: string, id: string, options?: { bypassCache?: boolean }): Promise<T | null> {
+  if (isDirectBrowserAccessBlocked(path, 'read')) {
+    logBlockedDirectBrowserAccess(`${path}/${id}`, OperationType.GET);
+    return null;
+  }
   const docKey = `${path}/${id}`;
   if (!options?.bypassCache) {
     const cached = docReadCache.get(docKey);
@@ -448,6 +535,10 @@ export async function setDocument(
   options?: { forceWrite?: boolean }
 ): Promise<{ confirmed: boolean; skipped?: boolean; version?: number }> {
   const docKey = `${path}/${id}`;
+  if (isDirectBrowserAccessBlocked(path, 'write') || (docKey === 'settings/campaign' && typeof window !== 'undefined' && !isLegacyDirectFirestoreFallbackAllowed())) {
+    logBlockedDirectBrowserAccess(docKey, OperationType.WRITE);
+    return { confirmed: false };
+  }
   try {
     // 1. Automatically convert & upload any raw Base64 media fields to Storage so Firestore stays 100% clean
     const mediaSanitized =
@@ -538,6 +629,10 @@ export async function updateDocument(
   options?: { forceWrite?: boolean }
 ): Promise<{ confirmed: boolean; skipped?: boolean; version?: number }> {
   const docKey = `${path}/${id}`;
+  if (isDirectBrowserAccessBlocked(path, 'write') || (docKey === 'settings/campaign' && typeof window !== 'undefined' && !isLegacyDirectFirestoreFallbackAllowed())) {
+    logBlockedDirectBrowserAccess(docKey, OperationType.UPDATE);
+    return { confirmed: false };
+  }
   try {
     // 1. Automatically convert & upload any raw Base64 media fields to Storage
     const mediaSanitized = await sanitizeDocumentMediaFields(path, id, data);
@@ -603,6 +698,10 @@ export async function updateDocument(
 
 export async function removeDocument(path: string, id: string): Promise<boolean> {
   const docKey = `${path}/${id}`;
+  if (isDirectBrowserAccessBlocked(path, 'write') || (docKey === 'settings/campaign' && typeof window !== 'undefined' && !isLegacyDirectFirestoreFallbackAllowed())) {
+    logBlockedDirectBrowserAccess(docKey, OperationType.DELETE);
+    return false;
+  }
   try {
     notifySyncState({
       status: 'saving',
@@ -634,6 +733,10 @@ export async function batchSetDocuments(
   items: Array<{ id: string; data: any }>
 ): Promise<boolean> {
   if (items.length === 0) return true;
+  if (isDirectBrowserAccessBlocked(path, 'write')) {
+    logBlockedDirectBrowserAccess(path, OperationType.WRITE);
+    return false;
+  }
   try {
     notifySyncState({
       status: 'saving',
@@ -677,6 +780,10 @@ export async function batchSetDocuments(
 }
 
 export function subscribeToCollection<T>(path: string, callback: (data: T[]) => void) {
+  if (isDirectBrowserAccessBlocked(path, 'read')) {
+    logBlockedDirectBrowserAccess(path, OperationType.LIST);
+    return () => {};
+  }
   return onSnapshot(
     collection(db, path),
     (snap) => {
@@ -693,6 +800,10 @@ export function subscribeToCollection<T>(path: string, callback: (data: T[]) => 
 
 export function subscribeToDocument<T>(path: string, id: string, callback: (data: T | null) => void) {
   const docKey = `${path}/${id}`;
+  if (isDirectBrowserAccessBlocked(path, 'read')) {
+    logBlockedDirectBrowserAccess(docKey, OperationType.GET);
+    return () => {};
+  }
   return onSnapshot(
     doc(db, path, id),
     (snap) => {
@@ -713,6 +824,10 @@ export async function queryDocuments<T>(
   operator: any,
   value: any
 ): Promise<T[]> {
+  if (isDirectBrowserAccessBlocked(path, 'read')) {
+    logBlockedDirectBrowserAccess(path, OperationType.LIST);
+    return [];
+  }
   try {
     const q = query(collection(db, path), where(field, operator, value));
     const snap = await getDocs(q);
@@ -731,6 +846,10 @@ export function subscribeToQuery<T>(
   value: any,
   callback: (data: T[]) => void
 ) {
+  if (isDirectBrowserAccessBlocked(path, 'read')) {
+    logBlockedDirectBrowserAccess(path, OperationType.LIST);
+    return () => {};
+  }
   const q = query(collection(db, path), where(field, operator, value));
   return onSnapshot(
     q,
@@ -747,6 +866,10 @@ export function subscribeToQuery<T>(
 const seasonPilgrimsCache = new Map<string, { data: any[]; expiresAt: number }>();
 
 export async function getSeasonPilgrims<T = any>(seasonYear: string = '1448'): Promise<T[]> {
+  if (isDirectBrowserAccessBlocked('pilgrims', 'read')) {
+    logBlockedDirectBrowserAccess('pilgrims', OperationType.LIST);
+    return [];
+  }
   const cached = seasonPilgrimsCache.get(seasonYear);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.data as T[];
@@ -782,6 +905,10 @@ export function subscribeToSeasonPilgrims<T = any>(
   seasonYear: string = '1448',
   callback: (data: T[]) => void
 ) {
+  if (isDirectBrowserAccessBlocked('pilgrims', 'read')) {
+    logBlockedDirectBrowserAccess('pilgrims', OperationType.LIST);
+    return () => {};
+  }
   let didFallbackScan = false;
   const q = query(collection(db, 'pilgrims'), where('seasonYear', '==', seasonYear));
   return onSnapshot(

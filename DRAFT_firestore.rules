@@ -1,0 +1,571 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // DRAFT PRODUCTION-TARGET HARDENED FIRESTORE SECURITY RULES (PHASE 6)
+    // -------------------------------------------------------------------------
+    // WARNING: DO NOT DEPLOY TO PRODUCTION UNTIL:
+    //   1. GCP Project ownership is confirmed (User-Owned vs Starter Tier), AND
+    //   2. server.ts is migrated from Client Web SDK to Firebase Admin SDK
+    //      (or all staff/pilgrims authenticate via Firebase Auth ID tokens).
+    // Deploying these rules while server.ts uses unauthenticated Client Web SDK
+    // will cause HTTP 500 / PERMISSION_DENIED on server API routes.
+    // =========================================================================
+
+    // Default Catch-All: Deny all unspecified collections and paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Core Authentication & RBAC Helper Functions
+    // =========================================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'alqaemhajj313@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128;
+    }
+
+    function isActiveStaffDoc(userDoc) {
+      return userDoc != null &&
+        userDoc.data != null &&
+        (!('status' in userDoc.data) || userDoc.data.status != 'suspended');
+    }
+
+    function isVerifiedStaff() {
+      return isSuperAdmin() || (
+        isAuthenticated() &&
+        exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid)) &&
+        isActiveStaffDoc(get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)))
+      );
+    }
+
+    function staffRole() {
+      return isSuperAdmin()
+        ? 'الإدارة العامة'
+        : get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.role;
+    }
+
+    function isGeneralAdmin() {
+      return isSuperAdmin() || (isVerifiedStaff() && staffRole() == 'الإدارة العامة');
+    }
+
+    function isOfficeOrGeneralAdmin() {
+      return isGeneralAdmin() || (isVerifiedStaff() && staffRole() == 'الإشراف المكتبي');
+    }
+
+    function isFinanceOrGeneralAdmin() {
+      return isGeneralAdmin() || (isVerifiedStaff() && staffRole() == 'الإشراف المالي');
+    }
+
+    function isReligiousOrGeneralAdmin() {
+      return isGeneralAdmin() || (isVerifiedStaff() && staffRole() == 'الإشراف الديني');
+    }
+
+    function isCulturalOrGeneralAdmin() {
+      return isGeneralAdmin() || (isVerifiedStaff() && staffRole() == 'الإشراف الثقافي');
+    }
+
+    // =========================================================================
+    // 1. PUBLIC READ-ONLY WEBSITE CATALOG & CONTENT COLLECTIONS
+    //    (Public read permitted; all writes require verified authorized staff)
+    // =========================================================================
+
+    match /packages/{packageId} {
+      allow read: if true;
+      allow create, update: if isGeneralAdmin() && isValidId(packageId) &&
+        request.resource.data.title is string &&
+        request.resource.data.title.size() > 0 &&
+        request.resource.data.title.size() <= 300;
+      allow delete: if isGeneralAdmin() && isValidId(packageId);
+    }
+
+    match /announcements/{announcementId} {
+      allow read: if true;
+      allow create, update: if isCulturalOrGeneralAdmin() && isValidId(announcementId) &&
+        request.resource.data.title is string &&
+        request.resource.data.title.size() > 0 &&
+        request.resource.data.title.size() <= 500;
+      allow delete: if isCulturalOrGeneralAdmin() && isValidId(announcementId);
+    }
+
+    match /seasons/{seasonId} {
+      allow read: if true;
+      allow create, update: if isGeneralAdmin() && isValidId(seasonId) &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() > 0 &&
+        request.resource.data.name.size() <= 200 &&
+        request.resource.data.hijriYear is string &&
+        request.resource.data.hijriYear.size() > 0 &&
+        request.resource.data.hijriYear.size() <= 10 &&
+        request.resource.data.status in ['active', 'completed', 'archived'];
+      allow delete: if isGeneralAdmin() && isValidId(seasonId);
+    }
+
+    match /cultural_programs/{docId} {
+      allow read: if true;
+      allow create, update: if isCulturalOrGeneralAdmin() && isValidId(docId) &&
+        request.resource.data.title is string &&
+        request.resource.data.title.size() > 0 &&
+        request.resource.data.title.size() <= 300;
+      allow delete: if isCulturalOrGeneralAdmin() && isValidId(docId);
+    }
+
+    match /registration_forms/{formId} {
+      allow read: if true;
+      allow create, update: if isGeneralAdmin() && isValidId(formId) &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() > 0 &&
+        request.resource.data.name.size() <= 250 &&
+        request.resource.data.sections is list &&
+        request.resource.data.sections.size() <= 30 &&
+        request.resource.data.status in ['active', 'draft', 'archived'];
+      allow delete: if isGeneralAdmin() && isValidId(formId);
+    }
+
+    match /mediaAssets/{assetId} {
+      allow read: if true;
+      allow create, update: if isVerifiedStaff() && isValidId(assetId) &&
+        request.resource.data.fileHash is string &&
+        request.resource.data.fileHash.size() > 0 &&
+        request.resource.data.fileHash.size() <= 128 &&
+        request.resource.data.url is string &&
+        request.resource.data.url.size() > 0 &&
+        request.resource.data.url.size() <= 2048 &&
+        !request.resource.data.url.matches('^data:.*') &&
+        request.resource.data.mimeType is string &&
+        request.resource.data.mimeType.size() <= 100;
+      allow delete: if isGeneralAdmin() && isValidId(assetId);
+    }
+
+    function isValidManasikStage(data) {
+      return data.title is string &&
+        data.title.size() > 0 &&
+        data.title.size() <= 250 &&
+        data.order is number &&
+        data.isEnabled is bool &&
+        data.rituals is list &&
+        data.rituals.size() <= 100;
+    }
+
+    match /manasik_stages/{stageId} {
+      allow read: if true;
+      allow create, update: if isReligiousOrGeneralAdmin() && isValidId(stageId) &&
+        isValidManasikStage(request.resource.data);
+      allow delete: if isReligiousOrGeneralAdmin() && isValidId(stageId);
+    }
+
+    // Religious Public Educational Content
+    match /religious_guides/{docId} {
+      allow read: if true;
+      allow create, update, delete: if isReligiousOrGeneralAdmin() && isValidId(docId);
+    }
+    match /religious_programs/{docId} {
+      allow read: if true;
+      allow create, update, delete: if isReligiousOrGeneralAdmin() && isValidId(docId);
+    }
+    match /religious_lessons/{docId} {
+      allow read: if true;
+      allow create, update, delete: if isReligiousOrGeneralAdmin() && isValidId(docId);
+    }
+    match /religious_questions/{docId} {
+      allow read: if true;
+      allow create, update, delete: if isReligiousOrGeneralAdmin() && isValidId(docId);
+    }
+    match /religious_references/{docId} {
+      allow read: if true;
+      allow create, update, delete: if isReligiousOrGeneralAdmin() && isValidId(docId);
+    }
+    match /religious_fiqh_sections/{docId} {
+      allow read: if true;
+      allow create, update: if isReligiousOrGeneralAdmin() && isValidId(docId) &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() > 0 &&
+        request.resource.data.name.size() <= 200;
+      allow delete: if isReligiousOrGeneralAdmin() && isValidId(docId);
+    }
+
+    // Public-Facing Campaign Settings Document ONLY (Other /settings/* docs are staff-only)
+    match /settings/campaign {
+      allow read: if true;
+      allow create, update: if isGeneralAdmin();
+      allow delete: if false;
+    }
+    match /settings/{docId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isGeneralAdmin() && isValidId(docId);
+      allow delete: if isGeneralAdmin() && isValidId(docId) && docId != 'campaign';
+    }
+
+    // Advisor Knowledge Base: Public sees ONLY approved public items
+    match /advisor_knowledge/{itemId} {
+      allow read: if (
+        resource.data.classification in ['Public', 'Approved'] &&
+        resource.data.isApprovedForAdvisor == true &&
+        resource.data.isPublicVisible == true
+      ) || isVerifiedStaff();
+      allow create, update: if isVerifiedStaff() && isValidId(itemId) &&
+        request.resource.data.title is string &&
+        request.resource.data.title.size() > 0 &&
+        request.resource.data.title.size() <= 300 &&
+        request.resource.data.content is string &&
+        request.resource.data.content.size() > 0 &&
+        request.resource.data.content.size() <= 15000 &&
+        request.resource.data.classification in ['Public', 'Approved', 'Admin Only', 'Confidential'];
+      allow delete: if isGeneralAdmin() && isValidId(itemId);
+    }
+
+    function isValidJourneyScheduleEvent(data) {
+      return data.stageType in ['assembly', 'departure', 'arrival', 'housing_checkin', 'mashaer_transfer', 'return_trip'] &&
+        data.title is string &&
+        data.title.size() > 0 &&
+        data.title.size() <= 220 &&
+        data.description is string &&
+        data.description.size() <= 2000 &&
+        data.date is string &&
+        data.date.size() > 0 &&
+        data.date.size() <= 40 &&
+        data.targetAudienceType in ['all', 'transport', 'package', 'group'] &&
+        data.seasonYear is string &&
+        data.seasonYear.size() > 0 &&
+        data.seasonYear.size() <= 12;
+    }
+
+    match /journey_schedule_events/{eventId} {
+      allow read: if true;
+      allow create, update: if isOfficeOrGeneralAdmin() && isValidId(eventId) &&
+        isValidJourneyScheduleEvent(request.resource.data);
+      allow delete: if isOfficeOrGeneralAdmin() && isValidId(eventId);
+    }
+
+    function isValidPilgrimGuideItem(data) {
+      return data.category in ['instructions', 'guide_files', 'videos', 'religious_programs', 'cultural_programs', 'faq', 'pre_travel'] &&
+        data.title is string &&
+        data.title.size() > 0 &&
+        data.title.size() <= 240 &&
+        data.content is string &&
+        data.content.size() > 0 &&
+        data.content.size() <= 6000 &&
+        data.targetAudienceType in ['all', 'transport', 'package', 'group'] &&
+        data.seasonYear is string &&
+        data.seasonYear.size() > 0 &&
+        data.seasonYear.size() <= 12 &&
+        (!('resourceUrl' in data) || data.resourceUrl == null || data.resourceUrl == '' ||
+          (data.resourceUrl is string && data.resourceUrl.size() <= 2048 && data.resourceUrl.matches('^https://.*')));
+    }
+
+    match /pilgrim_guide_items/{itemId} {
+      allow read: if true;
+      allow create, update: if isVerifiedStaff() && isValidId(itemId) &&
+        isValidPilgrimGuideItem(request.resource.data);
+      allow delete: if isVerifiedStaff() && isValidId(itemId);
+    }
+
+    // =========================================================================
+    // 2. SENSITIVE PII, FINANCIAL, AUTH & OPERATIONAL COLLECTIONS
+    //    ZERO public reads (`allow read: if true` COMPLETELY REMOVED!)
+    //    Client browser access restricted strictly to verified RBAC staff or
+    //    blocked completely in favor of server-side Admin SDK APIs.
+    // =========================================================================
+
+    // ADMIN USERS (Contains PBKDF2 hashes & TOTP secrets — NEVER readable publicly)
+    match /adminUsers/{userId} {
+      allow read: if isGeneralAdmin() || (isAuthenticated() && request.auth.uid == userId);
+      allow create, update: if isGeneralAdmin() && isValidId(userId) &&
+        request.resource.data.username is string &&
+        request.resource.data.role is string;
+      allow delete: if isGeneralAdmin() && isValidId(userId) && userId != 'usr-1';
+    }
+
+    // AUTH LOCKOUTS & TRUSTED DEVICES (Server/Admin only — never public)
+    match /auth_lockouts/{lockoutId} {
+      allow read: if isGeneralAdmin();
+      allow write: if isGeneralAdmin() && isValidId(lockoutId);
+    }
+
+    match /trusted_devices/{deviceId} {
+      allow read: if isGeneralAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow create, update: if isGeneralAdmin() && isValidId(deviceId) &&
+        request.resource.data.userId is string &&
+        request.resource.data.deviceTokenHash is string &&
+        request.resource.data.deviceTokenHash.size() == 64 &&
+        request.resource.data.deviceFingerprint is string &&
+        request.resource.data.deviceFingerprint.size() == 64 &&
+        request.resource.data.biometricEnabled is bool;
+      allow delete: if isGeneralAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+    }
+
+    // PILGRIMS (Contains National ID, Phone, Medical, Financial & Housing PII)
+    match /pilgrims/{pilgrimId} {
+      allow read: if isVerifiedStaff();
+      allow create: if isOfficeOrGeneralAdmin() && isValidId(pilgrimId) &&
+        request.resource.data.nationalId is string &&
+        request.resource.data.firstName is string;
+      allow update: if (isOfficeOrGeneralAdmin() || isFinanceOrGeneralAdmin()) && isValidId(pilgrimId) &&
+        request.resource.data.nationalId is string &&
+        request.resource.data.firstName is string;
+      allow delete: if isGeneralAdmin() && isValidId(pilgrimId);
+    }
+
+    // PILGRIM JOURNEY RECORDS (Contains internal adminNotes, requirements & audit timeline)
+    function isValidPilgrimJourneyRecord(data) {
+      return data.pilgrimId is string &&
+        data.pilgrimId.size() > 0 &&
+        data.pilgrimId.size() <= 128 &&
+        data.seasonYear is string &&
+        data.seasonYear.size() > 0 &&
+        data.seasonYear.size() <= 12 &&
+        (!('documents' in data) || (data.documents is list && data.documents.size() <= 40)) &&
+        (!('adminRequirements' in data) || (data.adminRequirements is list && data.adminRequirements.size() <= 40)) &&
+        (!('tasks' in data) || (data.tasks is list && data.tasks.size() <= 80)) &&
+        (!('serviceRequests' in data) || (data.serviceRequests is list && data.serviceRequests.size() <= 80)) &&
+        (!('adminNotes' in data) || (data.adminNotes is list && data.adminNotes.size() <= 100)) &&
+        (!('timeline' in data) || (data.timeline is list && data.timeline.size() <= 120));
+    }
+
+    match /pilgrim_journey_records/{pilgrimId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isVerifiedStaff() && isValidId(pilgrimId) &&
+        isValidPilgrimJourneyRecord(request.resource.data);
+      allow delete: if isGeneralAdmin() && isValidId(pilgrimId);
+    }
+
+    // CRM TICKETS (Contains pilgrim PII, complaints & private internal staff notes)
+    function isValidCrmTicket(data) {
+      return data.ticketNumber is string &&
+        data.ticketNumber.size() > 0 &&
+        data.ticketNumber.size() <= 40 &&
+        data.pilgrimName is string &&
+        data.pilgrimName.size() > 0 &&
+        data.pilgrimName.size() <= 200 &&
+        data.pilgrimNationalId is string &&
+        data.pilgrimNationalId.size() <= 40 &&
+        data.categoryName is string &&
+        data.categoryName.size() > 0 &&
+        data.categoryName.size() <= 150 &&
+        data.subject is string &&
+        data.subject.size() > 0 &&
+        data.subject.size() <= 300 &&
+        data.description is string &&
+        data.description.size() > 0 &&
+        data.description.size() <= 5000 &&
+        data.priority in ['عاجل', 'مرتفع', 'متوسط', 'منخفض'] &&
+        data.status in ['جديد', 'تم الاستلام', 'قيد المعالجة', 'بانتظار معلومات من الحاج', 'محول إلى قسم آخر', 'تم الحل', 'مغلق'] &&
+        data.department in ['مركز خدمة الحجاج', 'الإدارة العامة', 'الإشراف المكتبي', 'الإشراف المالي', 'مسؤول الطيران', 'مسؤول النقل والحافلات', 'مسؤول السكن', 'الإشراف الديني', 'الإشراف الثقافي'] &&
+        (!('messages' in data) || (data.messages is list && data.messages.size() <= 300)) &&
+        (!('transferHistory' in data) || (data.transferHistory is list && data.transferHistory.size() <= 50)) &&
+        (!('editHistory' in data) || (data.editHistory is list && data.editHistory.size() <= 100)) &&
+        (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20)) &&
+        (!('reopenCount' in data) || (data.reopenCount is number && data.reopenCount >= 0 && data.reopenCount <= 50)) &&
+        (!('version' in data) || (data.version is number && data.version >= 1)) &&
+        (!('serviceRating' in data) || (data.serviceRating is number && data.serviceRating >= 1 && data.serviceRating <= 5));
+    }
+
+    match /crm_tickets/{ticketId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isVerifiedStaff() && isValidId(ticketId) &&
+        isValidCrmTicket(request.resource.data);
+      // Auditable CRM records must never be hard-deleted
+      allow delete: if false;
+    }
+
+    // NOTIFICATIONS & PILGRIM PERSONAL INBOXES
+    match /notifications/{notificationId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isOfficeOrGeneralAdmin() && isValidId(notificationId) &&
+        request.resource.data.title is string &&
+        request.resource.data.title.size() > 0 &&
+        request.resource.data.title.size() <= 300 &&
+        request.resource.data.body is string &&
+        request.resource.data.body.size() <= 4000;
+      allow delete: if isGeneralAdmin() && isValidId(notificationId);
+    }
+
+    match /pilgrim_notifications/{inboxId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isOfficeOrGeneralAdmin() && isValidId(inboxId) &&
+        request.resource.data.pilgrimId is string &&
+        request.resource.data.notificationId is string;
+      allow delete: if isGeneralAdmin() && isValidId(inboxId);
+    }
+
+    // OPERATIONS: GROUPS, FLIGHTS, BUSES, HOTELS & CONCURRENCY LOCKS
+    function isValidOperationalGroup(data) {
+      return data.groupNumber is string && data.groupNumber.size() > 0 && data.groupNumber.size() <= 40 &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
+        data.seasonYear is string && data.seasonYear.size() > 0 && data.seasonYear.size() <= 12 &&
+        data.capacity is number && data.capacity >= 1 && data.capacity <= 500;
+    }
+    match /operational_groups/{groupId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isOfficeOrGeneralAdmin() && isValidId(groupId) && isValidOperationalGroup(request.resource.data);
+      allow delete: if isGeneralAdmin() && isValidId(groupId);
+    }
+
+    function isValidOperationalFlight(data) {
+      return data.airline is string && data.airline.size() > 0 && data.airline.size() <= 120 &&
+        data.flightNumber is string && data.flightNumber.size() > 0 && data.flightNumber.size() <= 60 &&
+        data.seasonYear is string && data.seasonYear.size() > 0 && data.seasonYear.size() <= 12 &&
+        (!('capacity' in data) || (data.capacity is number && data.capacity >= 1 && data.capacity <= 600)) &&
+        (!('passengers' in data) || data.passengers is map);
+    }
+    match /operational_flights/{flightId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isOfficeOrGeneralAdmin() && isValidId(flightId) && isValidOperationalFlight(request.resource.data);
+      allow delete: if isGeneralAdmin() && isValidId(flightId);
+    }
+
+    function isValidOperationalBus(data) {
+      return data.busNumber is string && data.busNumber.size() > 0 && data.busNumber.size() <= 80 &&
+        data.seasonYear is string && data.seasonYear.size() > 0 && data.seasonYear.size() <= 12 &&
+        data.capacity is number && data.capacity >= 1 && data.capacity <= 80;
+    }
+    match /operational_buses/{busId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isOfficeOrGeneralAdmin() && isValidId(busId) && isValidOperationalBus(request.resource.data);
+      allow delete: if isGeneralAdmin() && isValidId(busId);
+    }
+
+    function isValidOperationalHotel(data) {
+      return data.hotelName is string && data.hotelName.size() > 0 && data.hotelName.size() <= 200 &&
+        data.location in ['مكة المكرمة', 'المدينة المنورة', 'منى'] &&
+        data.seasonYear is string && data.seasonYear.size() > 0 && data.seasonYear.size() <= 12 &&
+        data.rooms is list && data.rooms.size() <= 500;
+    }
+    match /operational_hotels/{hotelId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isOfficeOrGeneralAdmin() && isValidId(hotelId) && isValidOperationalHotel(request.resource.data);
+      allow delete: if isGeneralAdmin() && isValidId(hotelId);
+    }
+
+    function isValidAllocationLock(data) {
+      return data.resourceType in ['bus_seat', 'bus_pool', 'flight_seat', 'flight_ticket', 'hotel_room', 'group_pool'] &&
+        data.resourceKey is string && data.resourceKey.size() > 0 && data.resourceKey.size() <= 160 &&
+        data.holderPilgrimIds is list && data.holderPilgrimIds.size() <= 500 &&
+        (!('holderStays' in data) || data.holderStays is map) &&
+        data.capacity is number && data.capacity >= 1 && data.capacity <= 500;
+    }
+    match /allocation_locks/{lockId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isOfficeOrGeneralAdmin() && isValidId(lockId) && isValidAllocationLock(request.resource.data);
+      allow delete: if isOfficeOrGeneralAdmin() && isValidId(lockId);
+    }
+
+    // GIFTS & RELIGIOUS PILGRIM-SPECIFIC RECORDS
+    match /gift_distributions/{distributionId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isOfficeOrGeneralAdmin() && isValidId(distributionId);
+      allow delete: if isGeneralAdmin() && isValidId(distributionId);
+    }
+    match /gift_communications/{commId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isOfficeOrGeneralAdmin() && isValidId(commId);
+      allow delete: if isGeneralAdmin() && isValidId(commId);
+    }
+    match /religious_attendance/{docId} {
+      allow read: if isVerifiedStaff();
+      allow create, update, delete: if isReligiousOrGeneralAdmin() && isValidId(docId);
+    }
+    match /religious_assessments/{docId} {
+      allow read: if isVerifiedStaff();
+      allow create, update, delete: if isReligiousOrGeneralAdmin() && isValidId(docId);
+    }
+    match /religious_pilgrim_progress/{docId} {
+      allow read: if isVerifiedStaff();
+      allow create, update, delete: if isReligiousOrGeneralAdmin() && isValidId(docId);
+    }
+    match /religious_inquiries/{docId} {
+      allow read: if isVerifiedStaff();
+      allow create, update, delete: if isReligiousOrGeneralAdmin() && isValidId(docId);
+    }
+    match /pilgrim_manasik_progress/{pilgrimKey} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isVerifiedStaff() && isValidId(pilgrimKey) &&
+        request.resource.data.nationalId is string &&
+        request.resource.data.nationalId.size() > 0 &&
+        request.resource.data.nationalId.size() <= 30 &&
+        request.resource.data.completedRitualIds is list &&
+        request.resource.data.completedRitualIds.size() <= 500;
+      allow delete: if isGeneralAdmin() && isValidId(pilgrimKey);
+    }
+
+    // ADVISOR INQUIRIES & FEEDBACK
+    match /advisor_inquiries/{inquiryId} {
+      allow read: if isVerifiedStaff();
+      allow create: if isValidId(inquiryId) &&
+        request.resource.data.question is string &&
+        request.resource.data.question.size() > 0 &&
+        request.resource.data.question.size() <= 1200 &&
+        request.resource.data.answer is string &&
+        request.resource.data.answer.size() <= 5000;
+      allow update, delete: if isGeneralAdmin() && isValidId(inquiryId);
+    }
+
+    match /feedback/{feedbackId} {
+      allow read: if isVerifiedStaff();
+      allow create: if isValidId(feedbackId) &&
+        request.resource.data.rating is number &&
+        request.resource.data.rating >= 1 &&
+        request.resource.data.rating <= 5;
+      allow update, delete: if isGeneralAdmin() && isValidId(feedbackId);
+    }
+
+    // IMMUTABLE GOVERNANCE LOGS, REPORT PRESETS & SYSTEM BACKUPS
+    match /activityLogs/{logId} {
+      allow read: if isGeneralAdmin();
+      allow create: if isVerifiedStaff() && isValidId(logId) &&
+        request.resource.data.action is string &&
+        request.resource.data.action.size() <= 1000;
+      allow update, delete: if false;
+    }
+
+    function isValidReportPreset(data) {
+      return data.name is string && data.name.size() > 0 && data.name.size() <= 160 &&
+        data.reportId is string && data.reportId.size() > 0 && data.reportId.size() <= 80 &&
+        data.category in ['pilgrims', 'finance', 'transport', 'housing', 'operations'] &&
+        data.filters is map;
+    }
+    match /report_presets/{presetId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isVerifiedStaff() && isValidId(presetId) && isValidReportPreset(request.resource.data);
+      allow delete: if isGeneralAdmin() && isValidId(presetId);
+    }
+
+    function isValidSystemBackup(data) {
+      return data.versionLabel is string && data.versionLabel.size() > 0 && data.versionLabel.size() <= 80 &&
+        data.sha256Checksum is string && data.sha256Checksum.size() == 64 &&
+        data.sizeBytes is number && data.sizeBytes >= 0 &&
+        data.totalDocuments is number && data.totalDocuments >= 0 &&
+        data.status in ['verified', 'partial', 'failed'];
+    }
+    match /system_backups/{backupId} {
+      allow read: if isGeneralAdmin();
+      allow create: if isGeneralAdmin() && isValidId(backupId) && isValidSystemBackup(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // PRESENCE & SITE STATS (Restricted non-PII counters)
+    match /adminPresences/{docId} {
+      allow read: if isVerifiedStaff();
+      allow write: if isVerifiedStaff() && isValidId(docId);
+    }
+    match /onlineVisitors/{docId} {
+      allow read: if isVerifiedStaff();
+      allow create, update: if isValidId(docId);
+      allow delete: if isVerifiedStaff() && isValidId(docId);
+    }
+    match /siteStats/{docId} {
+      allow read: if true;
+      allow write: if isGeneralAdmin() && isValidId(docId);
+    }
+  }
+}

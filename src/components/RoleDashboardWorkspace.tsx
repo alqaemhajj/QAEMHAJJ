@@ -1,5 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { subscribeToCollection, setDocument } from '../lib/db';
+import { createServerPollingSubscription, SECONDARY_CATALOG_POLL_MS } from '../lib/adminApiClient';
+import { resolveApiUrl } from '../lib/apiClient';
+import { buildVerifiedAdminHeaders } from '../lib/governanceDb';
+import { fetchWithTimeout } from '../utils/safeFetch';
 import {
   ShieldCheck,
   Briefcase,
@@ -158,22 +161,67 @@ export const RoleDashboardWorkspace: React.FC<RoleDashboardWorkspaceProps> = ({
   const [newProgType, setNewProgType] = useState<CulturalProgramItem['type']>('محاضرة توعوية');
   const [newProgLocation, setNewProgLocation] = useState('مقر القافلة');
 
+  const canPollInquiries = officialRole === 'الإدارة العامة' || officialRole === 'الإشراف الديني';
+  const canPollPrograms = officialRole === 'الإدارة العامة' || officialRole === 'الإشراف الثقافي';
+
   useEffect(() => {
-    const unsubInquiries = subscribeToCollection<ReligiousInquiryItem>('religious_inquiries', (docs) => {
-      if (docs.length > 0) {
-        setInquiries(docs);
-      }
-    });
-    const unsubPrograms = subscribeToCollection<CulturalProgramItem>('cultural_programs', (docs) => {
-      if (docs.length > 0) {
-        setCulturalPrograms(docs);
-      }
-    });
+    const unsubs: Array<() => void> = [];
+    if (canPollInquiries) {
+      unsubs.push(
+        createServerPollingSubscription<ReligiousInquiryItem[]>(
+          async () => {
+            const headers = await buildVerifiedAdminHeaders(currentAdminUser);
+            if (!headers.Authorization) return [];
+            const resp = await fetchWithTimeout(
+              resolveApiUrl('/api/role-workspace/religious-inquiries'),
+              { method: 'GET', headers, timeoutMs: 8000 }
+            );
+            if (resp.status === 401) {
+              const err: any = new Error('Unauthorized');
+              err.status = 401;
+              throw err;
+            }
+            if (!resp.ok) return [];
+            const json = await resp.json().catch(() => ({}));
+            return Array.isArray(json?.items) ? (json.items as ReligiousInquiryItem[]) : [];
+          },
+          (docs) => {
+            if (docs.length > 0) setInquiries(docs);
+          },
+          { intervalMs: SECONDARY_CATALOG_POLL_MS }
+        )
+      );
+    }
+    if (canPollPrograms) {
+      unsubs.push(
+        createServerPollingSubscription<CulturalProgramItem[]>(
+          async () => {
+            const headers = await buildVerifiedAdminHeaders(currentAdminUser);
+            if (!headers.Authorization) return [];
+            const resp = await fetchWithTimeout(
+              resolveApiUrl('/api/role-workspace/cultural-programs'),
+              { method: 'GET', headers, timeoutMs: 8000 }
+            );
+            if (resp.status === 401) {
+              const err: any = new Error('Unauthorized');
+              err.status = 401;
+              throw err;
+            }
+            if (!resp.ok) return [];
+            const json = await resp.json().catch(() => ({}));
+            return Array.isArray(json?.items) ? (json.items as CulturalProgramItem[]) : [];
+          },
+          (docs) => {
+            if (docs.length > 0) setCulturalPrograms(docs);
+          },
+          { intervalMs: SECONDARY_CATALOG_POLL_MS }
+        )
+      );
+    }
     return () => {
-      unsubInquiries();
-      unsubPrograms();
+      unsubs.forEach((u) => u());
     };
-  }, []);
+  }, [canPollInquiries, canPollPrograms, currentAdminUser]);
 
   const saveInquiries = async (updated: ReligiousInquiryItem[]) => {
     setInquiries(updated);
@@ -182,7 +230,14 @@ export const RoleDashboardWorkspace: React.FC<RoleDashboardWorkspaceProps> = ({
       return !prev || JSON.stringify(prev) !== JSON.stringify(u);
     });
     if (changed) {
-      await setDocument('religious_inquiries', changed.id, changed);
+      const headers = await buildVerifiedAdminHeaders(currentAdminUser);
+      if (!headers.Authorization) return;
+      await fetchWithTimeout(resolveApiUrl('/api/role-workspace/religious-inquiries'), {
+        method: 'POST',
+        headers,
+        timeoutMs: 8000,
+        body: JSON.stringify(changed),
+      });
     }
   };
 
@@ -193,7 +248,14 @@ export const RoleDashboardWorkspace: React.FC<RoleDashboardWorkspaceProps> = ({
       return !prev || JSON.stringify(prev) !== JSON.stringify(u);
     });
     if (changed) {
-      await setDocument('cultural_programs', changed.id, changed);
+      const headers = await buildVerifiedAdminHeaders(currentAdminUser);
+      if (!headers.Authorization) return;
+      await fetchWithTimeout(resolveApiUrl('/api/role-workspace/cultural-programs'), {
+        method: 'POST',
+        headers,
+        timeoutMs: 8000,
+        body: JSON.stringify(changed),
+      });
     }
   };
 

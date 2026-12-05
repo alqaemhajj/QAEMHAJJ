@@ -157,8 +157,7 @@ export const SharePortalModal: React.FC<SharePortalModalProps> = ({
           setQrLoading(false);
         }
       })
-      .catch((err) => {
-        console.warn('QR generation error:', err);
+      .catch(() => {
         if (active) setQrLoading(false);
       });
 
@@ -431,8 +430,8 @@ export const SharePortalModal: React.FC<SharePortalModalProps> = ({
 
       setDownloadDone(true);
       window.setTimeout(() => setDownloadDone(false), 3000);
-    } catch (err) {
-      console.warn('Promotional QR card download failed:', err);
+    } catch {
+      // Silently handle download cancellation/failure
     } finally {
       setDownloadingCard(false);
     }

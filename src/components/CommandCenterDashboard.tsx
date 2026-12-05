@@ -50,8 +50,10 @@ import type {
   JourneyRequirementsConfig,
   PilgrimJourneyRecord,
 } from '../types/pilgrimJourney';
-import { subscribeToCollection } from '../lib/db';
-import { fetchRequirementsConfigClient } from '../lib/pilgrimJourneyClient';
+import { createServerPollingSubscription, SECONDARY_CATALOG_POLL_MS } from '../lib/adminApiClient';
+import { subscribeToAuditLogsFeed } from '../lib/governanceDb';
+import { fetchJourneyRecordsMapClient, fetchRequirementsConfigClient } from '../lib/pilgrimJourneyClient';
+import { isGeneralAdminUser, canPerformOperation } from '../utils/rbac';
 import {
   computeCommandCenterSnapshot,
   DEFAULT_COMMAND_CENTER_FILTERS,
@@ -62,6 +64,20 @@ import {
   type CommandCenterPeriodFilter,
 } from '../utils/commandCenterEngine';
 import { createDefaultRequirementsConfig } from '../utils/pilgrimJourneyEngine';
+import type { CrmSettingsConfig, CrmTicket } from '../types/crm';
+import type {
+  OperationalBus,
+  OperationalFlight,
+  OperationalGroup,
+  OperationalHotel,
+} from '../types/operations';
+import { fetchCrmConfig, subscribeToCrmTickets } from '../lib/crmDb';
+import {
+  subscribeToOperationalBuses,
+  subscribeToOperationalFlights,
+  subscribeToOperationalGroups,
+  subscribeToOperationalHotels,
+} from '../lib/operationsDb';
 
 interface CommandCenterDashboardProps {
   pilgrims: Pilgrim[];
@@ -139,9 +155,15 @@ export const CommandCenterDashboard: React.FC<CommandCenterDashboardProps> = ({
   const [showAllAlerts, setShowAllAlerts] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
 
-  // Live Firestore subscriptions for journey records + activity logs
+  // Live Firestore subscriptions for journey records, activity logs, CRM tickets, and Phase 5 operations
   const [journeyRecordsList, setJourneyRecordsList] = useState<PilgrimJourneyRecord[]>([]);
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
+  const [crmTickets, setCrmTickets] = useState<CrmTicket[]>([]);
+  const [crmConfig, setCrmConfig] = useState<CrmSettingsConfig | null>(null);
+  const [operationalGroups, setOperationalGroups] = useState<OperationalGroup[]>([]);
+  const [operationalBuses, setOperationalBuses] = useState<OperationalBus[]>([]);
+  const [operationalFlights, setOperationalFlights] = useState<OperationalFlight[]>([]);
+  const [operationalHotels, setOperationalHotels] = useState<OperationalHotel[]>([]);
   const [requirementsConfig, setRequirementsConfig] = useState<JourneyRequirementsConfig>(() =>
     createDefaultRequirementsConfig()
   );
@@ -150,18 +172,36 @@ export const CommandCenterDashboard: React.FC<CommandCenterDashboardProps> = ({
   );
 
   useEffect(() => {
-    const unsubJourney = subscribeToCollection<PilgrimJourneyRecord>(
-      'pilgrim_journey_records',
-      (items) => {
-        setJourneyRecordsList(items);
-        setLastSyncedAt(
-          new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' })
-        );
-      }
+    const touchSync = () =>
+      setLastSyncedAt(new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' }));
+
+    const unsubJourney = createServerPollingSubscription<PilgrimJourneyRecord[]>(
+      () => fetchJourneyRecordsMapClient(currentAdminUser),
+      (records) => {
+        setJourneyRecordsList(records);
+        touchSync();
+      },
+      { intervalMs: SECONDARY_CATALOG_POLL_MS }
     );
-    const unsubLogs = subscribeToCollection<ActivityLog>('activityLogs', (items) => {
-      setActivityLogs(items.slice(0, 300));
+    const canViewAudit =
+      isGeneralAdminUser(currentAdminUser) ||
+      canPerformOperation(currentAdminUser, 'staff_system', 'view', campaignSettings?.rolePermissionTemplates);
+    const unsubLogs = canViewAudit
+      ? subscribeToAuditLogsFeed((items) => {
+          setActivityLogs((items as ActivityLog[]).slice(0, 300));
+        }, 200)
+      : () => {};
+    const unsubCrm = subscribeToCrmTickets((items) => {
+      setCrmTickets(items);
+      touchSync();
     });
+    const unsubGroups = subscribeToOperationalGroups((items) => {
+      setOperationalGroups(items);
+      touchSync();
+    });
+    const unsubBuses = subscribeToOperationalBuses(setOperationalBuses);
+    const unsubFlights = subscribeToOperationalFlights(setOperationalFlights);
+    const unsubHotels = subscribeToOperationalHotels(setOperationalHotels);
 
     fetchRequirementsConfigClient(currentAdminUser)
       .then((cfg) => {
@@ -169,9 +209,18 @@ export const CommandCenterDashboard: React.FC<CommandCenterDashboardProps> = ({
       })
       .catch(() => {});
 
+    fetchCrmConfig()
+      .then((cfg) => setCrmConfig(cfg))
+      .catch(() => {});
+
     return () => {
       unsubJourney();
       unsubLogs();
+      unsubCrm();
+      unsubGroups();
+      unsubBuses();
+      unsubFlights();
+      unsubHotels();
     };
   }, [currentAdminUser?.id]);
 
@@ -196,6 +245,12 @@ export const CommandCenterDashboard: React.FC<CommandCenterDashboardProps> = ({
         seasons,
         requirementsConfig,
         campaignSettings,
+        crmTickets,
+        crmConfig,
+        operationalGroups,
+        operationalBuses,
+        operationalFlights,
+        operationalHotels,
         currentAdminUser,
         filters,
       }),
@@ -209,6 +264,12 @@ export const CommandCenterDashboard: React.FC<CommandCenterDashboardProps> = ({
       seasons,
       requirementsConfig,
       campaignSettings,
+      crmTickets,
+      crmConfig,
+      operationalGroups,
+      operationalBuses,
+      operationalFlights,
+      operationalHotels,
       currentAdminUser,
       filters,
     ]

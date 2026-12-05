@@ -1,0 +1,74 @@
+[
+  {
+    "content": "تعلن قافلة القائم للحج والعمرة عن فتح باب التسجيل المبكر لحجاج بيت الله الحرام لموسم 1448هـ. سادرعوا بالتسجيل المبكر لضمان المقاعد وتأكيد الباقات المتاحة.",
+    "title": "فتح باب التسجيل لحج موسم 1448هـ",
+    "category": "هام",
+    "id": "ann-1",
+    "updatedAt": "2026-11-14T05:35:07.569Z",
+    "date": "2026-11-01",
+    "createdAt": "2026-11-14"
+  },
+  {
+    "videoUrl": "",
+    "date": "2026-11-10",
+    "displaySettings": {
+      "showImage": true,
+      "enableLightbox": true,
+      "highlightCard": false,
+      "showVideo": true
+    },
+    "seasonYear": "1448",
+    "createdAt": "2026-11-10",
+    "category": "توجيهات",
+    "isBold": true,
+    "textAlign": "right",
+    "seasonId": "season-1448",
+    "content": "\nالإرشاد الديني في قافلة القائم تحت رعاية سماحة آية الله السيد عبدالله الموسوي دام ظله",
+    "_version": 2,
+    "updatedAt": "2026-11-17T20:04:46.191Z",
+    "id": "ann-1794321505316",
+    "updatedAtIso": "2026-11-17T20:04:45.749Z",
+    "imageUrl": "/uploads/media/5d7c1fae7b457bebb3ff3d4401fd848d369955b1.webp",
+    "fontSize": "lg",
+    "title": "الإرشاد الديني",
+    "imageAssetId": "5d7c1fae7b457bebb3ff3d4401fd848d369955b1"
+  },
+  {
+    "title": "خدمتكم شرف",
+    "updatedAt": "2026-11-10T18:29:50.406Z",
+    "textAlign": "right",
+    "isBold": false,
+    "category": "مواعيد",
+    "videoUrl": "media://VID-219538859",
+    "createdAt": "2026-11-10",
+    "fontSize": "normal",
+    "imageUrl": "",
+    "displaySettings": {
+      "showVideo": true,
+      "enableLightbox": true,
+      "highlightCard": false,
+      "showImage": true
+    },
+    "id": "ann-1794335282056",
+    "content": "نتشرف بخدمتكم",
+    "date": "2026-11-10"
+  },
+  {
+    "date": "2026-11-15",
+    "updatedAt": "2026-11-14T05:35:07.927Z",
+    "title": "اللقاء التعريفي الأول للحجاج المجلين",
+    "createdAt": "2026-11-14",
+    "id": "ann-2",
+    "content": "ندعو جميع الحجاج المسجلين لحضور اللقاء التعريفي الأول في مقر القافلة للتعرف على الإرشادات الصحية والفقهية وسير رحلة المناسك.",
+    "category": "مواعيد"
+  },
+  {
+    "date": "2026-11-05",
+    "id": "ann-3",
+    "category": "توجيهات",
+    "title": "إرشادات الفحص الطبي والتطعيمات الرسمية",
+    "createdAt": "2026-11-14",
+    "updatedAt": "2026-11-14T05:35:08.236Z",
+    "content": "يرجى من جميع الحجاج استكمال الفحص الطبي وإصدار الشهادة الصحية عبر تطبيق صحتي وتثبيتها في النظام."
+  }
+]

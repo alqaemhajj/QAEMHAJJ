@@ -1,6 +1,3 @@
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
-import { db } from './firebase';
-import { getDocument, recordActivityLog, setDocument, subscribeToCollection } from './db';
 import type { Pilgrim } from '../types';
 import type {
   CrmDepartment,
@@ -10,242 +7,310 @@ import type {
   CrmTicketMessage,
   CrmTicketStatus,
 } from '../types/crm';
-import type { PilgrimJourneyRecord } from '../types/pilgrimJourney';
-import {
-  appendMessageToTicket,
-  createDefaultCrmConfig,
-  filterTicketsForPilgrim,
-  transferTicketToDepartment,
-} from '../utils/crmEngine';
-import { dispatchAutomatedNotificationsForPilgrim } from './pilgrimExperienceDb';
+import { createDefaultCrmConfig } from '../utils/crmEngine';
+import { safeStorage } from '../utils/safeStorage';
+import { resolveApiUrl, SERVER_API_REQUIRED_ERROR } from './apiClient';
+import { ADMIN_REALTIME_POLL_MS, createServerPollingSubscription } from './adminApiClient';
 
 export const CRM_TICKETS_COLLECTION = 'crm_tickets';
 export const CRM_CONFIG_DOC_ID = 'crm_config';
 
+function getStoredAdminToken(): string {
+  try {
+    return (safeStorage.getItem('qaem_admin_session_token') || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function buildAdminApiHeaders(): Record<string, string> | null {
+  const token = getStoredAdminToken();
+  if (!token) return null;
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token}`,
+  };
+}
+
+function buildPilgrimApiHeaders(
+  pilgrim?: { nationalId?: string; registrationReference?: string } | null
+): Record<string, string> | null {
+  const nat = String(pilgrim?.nationalId || '').trim();
+  const ref = String(pilgrim?.registrationReference || '').trim();
+  if (!nat || !ref) return null;
+  return {
+    'Content-Type': 'application/json',
+    'X-Pilgrim-National-Id': nat,
+    'X-Pilgrim-Reference': ref,
+  };
+}
+
 export async function fetchCrmConfig(): Promise<CrmSettingsConfig> {
-  const existing = await getDocument<CrmSettingsConfig>('settings', CRM_CONFIG_DOC_ID);
-  if (existing && Array.isArray(existing.categories) && existing.categories.length > 0) {
-    return existing;
+  if (typeof fetch !== 'function') {
+    return createDefaultCrmConfig();
+  }
+  try {
+    const res = await fetch(resolveApiUrl('/api/crm/config'), {
+      method: 'GET',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { config?: CrmSettingsConfig };
+      if (json.config && Array.isArray(json.config.categories) && json.config.categories.length > 0) {
+        return json.config;
+      }
+    }
+  } catch {
+    // fallback to static defaults when offline
   }
   return createDefaultCrmConfig();
 }
 
 export async function saveCrmConfig(
   config: CrmSettingsConfig,
-  actorName: string
+  _actorName: string
 ): Promise<CrmSettingsConfig> {
-  const payload: CrmSettingsConfig = {
-    ...config,
-    id: 'crm_config',
-    updatedAt: new Date().toISOString(),
-    updatedBy: actorName,
-  };
-  await setDocument('settings', CRM_CONFIG_DOC_ID, payload);
-  recordActivityLog({
-    adminId: actorName,
-    adminName: actorName,
-    category: 'المشرفين والإعدادات',
-    action: 'تحديث إعدادات مركز خدمة الحجاج ومستوى الخدمة (SLA)',
-    target: 'settings/crm_config',
-    details: `التصنيفات: ${payload.categories.length} | تفعيل SLA: ${payload.slaEnabled ? 'مفعل' : 'غير مفعل'}`,
-  }).catch(() => {});
-  return payload;
+  const adminHeaders = buildAdminApiHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  try {
+    const res = await fetch(resolveApiUrl('/api/crm/staff/config'), {
+      method: 'PUT',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        categories: config.categories,
+        slaEnabled: config.slaEnabled,
+        slaRules: config.slaRules,
+      }),
+    });
+
+    if (res.ok) {
+      const json = (await res.json()) as { config?: CrmSettingsConfig };
+      if (json.config) return json.config;
+      return config;
+    }
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'غير مصرح بتعديل إعدادات مركز الخدمة.');
+  } catch (err: any) {
+    if (err instanceof Error && err.message && !err.message.toLowerCase().includes('fetch') && !err.message.includes('ECONN')) {
+      throw err;
+    }
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
 }
 
 export function subscribeToCrmTickets(
   onData: (tickets: CrmTicket[]) => void,
-  _onError?: (err: unknown) => void
-): () => void {
-  return subscribeToCollection<CrmTicket>(
-    CRM_TICKETS_COLLECTION,
-    (rows) => {
-      const sorted = [...rows].sort(
-        (a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt)
-      );
-      onData(sorted);
-    }
-  );
-}
-
-/**
- * Strictly isolated real-time subscription for a single authenticated pilgrim.
- * Queries ONLY tickets matching the pilgrim's National ID and strips internal staff notes.
- */
-export function subscribeToPilgrimOwnTickets(
-  pilgrim: Pick<Pilgrim, 'id' | 'nationalId'>,
-  onData: (tickets: CrmTicket[]) => void,
   onError?: (err: unknown) => void
 ): () => void {
-  const cleanNat = String(pilgrim.nationalId || '').trim();
-  if (!cleanNat) {
+  const adminHeaders = buildAdminApiHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
     onData([]);
     return () => {};
   }
 
-  const q = query(
-    collection(db, CRM_TICKETS_COLLECTION),
-    where('pilgrimNationalId', '==', cleanNat)
-  );
-
-  return onSnapshot(
-    q,
-    (snap) => {
-      const raw: CrmTicket[] = snap.docs.map((d) => ({
-        ...(d.data() as CrmTicket),
-        id: d.id,
-      }));
-      onData(filterTicketsForPilgrim(raw, pilgrim));
+  return createServerPollingSubscription(
+    async () => {
+      const headers = buildAdminApiHeaders();
+      if (!headers) return [];
+      const res = await fetch(resolveApiUrl('/api/crm/staff/tickets'), {
+        method: 'GET',
+        headers,
+      });
+      if (res.status === 401) {
+        const err: any = new Error('Unauthorized');
+        err.status = 401;
+        throw err;
+      }
+      if (!res.ok) return [];
+      const json = (await res.json()) as { tickets?: CrmTicket[] };
+      const rows = Array.isArray(json.tickets) ? json.tickets : [];
+      return [...rows].sort(
+        (a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt)
+      );
     },
-    (err) => {
-      console.warn('Pilgrim CRM tickets subscription error:', err);
-      if (onError) onError(err);
-    }
+    onData,
+    { intervalMs: ADMIN_REALTIME_POLL_MS, onError }
   );
 }
 
-async function syncTicketToPilgrimJourneyTimeline(
-  ticket: CrmTicket,
-  eventTitle: string,
-  eventDetails: string,
-  actorName: string
-): Promise<void> {
-  if (!ticket.pilgrimId) return;
-  try {
-    const existing = await getDocument<PilgrimJourneyRecord>(
-      'pilgrim_journey_records',
-      ticket.pilgrimId
-    );
-    const nowIso = new Date().toISOString();
-    const mappedStatus: 'open' | 'in_progress' | 'resolved' | 'closed' =
-      ticket.status === 'مغلق'
-        ? 'closed'
-        : ticket.status === 'تم الحل'
-        ? 'resolved'
-        : ticket.status === 'جديد'
-        ? 'open'
-        : 'in_progress';
-
-    const mappedPriority: 'low' | 'medium' | 'high' | 'urgent' =
-      ticket.priority === 'عاجل'
-        ? 'urgent'
-        : ticket.priority === 'مرتفع'
-        ? 'high'
-        : ticket.priority === 'منخفض'
-        ? 'low'
-        : 'medium';
-
-    const mappedCategory = ticket.categoryName.includes('شكوى')
-      ? 'شكوى'
-      : ticket.categoryName.includes('سكن')
-      ? 'سكن'
-      : ticket.categoryName.includes('نقل') || ticket.categoryName.includes('تذكرة')
-      ? 'نقل'
-      : ticket.categoryName.includes('مالي')
-      ? 'مالية'
-      : 'استفسار عام';
-
-    const summaryItem = {
-      id: ticket.id,
-      ticketNumber: ticket.ticketNumber,
-      category: mappedCategory as any,
-      subject: ticket.subject,
-      description: ticket.description,
-      priority: mappedPriority,
-      status: mappedStatus,
-      assignedTo: ticket.assignedToName || ticket.department,
-      createdBy: ticket.createdByName,
-      createdAt: ticket.createdAt,
-      updatedAt: nowIso,
-      resolvedAt: ticket.resolvedAt,
-    };
-
-    const timelineEntry = {
-      id: `tl_crm_${Date.now().toString(36)}`,
-      timestamp: nowIso,
-      category: 'service_request' as const,
-      title: eventTitle,
-      details: eventDetails,
-      actorName,
-      source: 'journey' as const,
-    };
-
-    const currentRequests = existing?.serviceRequests || [];
-    const idx = currentRequests.findIndex((r) => r.id === ticket.id || r.ticketNumber === ticket.ticketNumber);
-    const nextRequests =
-      idx >= 0
-        ? currentRequests.map((r, i) => (i === idx ? summaryItem : r))
-        : [summaryItem, ...currentRequests].slice(0, 80);
-
-    const nextRecord: PilgrimJourneyRecord = {
-      id: ticket.pilgrimId,
-      pilgrimId: ticket.pilgrimId,
-      seasonYear: ticket.seasonYear || '1448',
-      documents: existing?.documents || [],
-      adminRequirements: existing?.adminRequirements || [],
-      tasks: existing?.tasks || [],
-      serviceRequests: nextRequests,
-      adminNotes: existing?.adminNotes || [],
-      timeline: [timelineEntry, ...(existing?.timeline || [])].slice(0, 120),
-      updatedAt: nowIso,
-    };
-
-    await setDocument('pilgrim_journey_records', ticket.pilgrimId, nextRecord);
-  } catch (err) {
-    console.warn('Non-blocking CRM -> Journey File sync warning:', err);
+/**
+ * Strictly isolated live subscription for a single authenticated pilgrim.
+ * Routes strictly through server-enforced `/api/crm/pilgrim/tickets/list`
+ * (stripping internal staff notes on the server).
+ */
+export function subscribeToPilgrimOwnTickets(
+  pilgrim: Pick<Pilgrim, 'id' | 'nationalId'> & { registrationReference?: string },
+  onData: (tickets: CrmTicket[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const pilgrimHeaders = buildPilgrimApiHeaders(pilgrim);
+  if (!pilgrimHeaders || typeof fetch !== 'function') {
+    onData([]);
+    return () => {};
   }
+
+  return createServerPollingSubscription(
+    async () => {
+      const res = await fetch(resolveApiUrl('/api/crm/pilgrim/tickets/list'), {
+        method: 'POST',
+        headers: pilgrimHeaders,
+        body: JSON.stringify({
+          nationalId: pilgrim.nationalId,
+          registrationReference: pilgrim.registrationReference,
+        }),
+      });
+      if (res.status === 401) {
+        const err: any = new Error('Unauthorized');
+        err.status = 401;
+        throw err;
+      }
+      if (!res.ok) return [];
+      const json = (await res.json()) as { tickets?: CrmTicket[] };
+      return Array.isArray(json.tickets) ? json.tickets : [];
+    },
+    onData,
+    { intervalMs: ADMIN_REALTIME_POLL_MS, onError }
+  );
 }
 
-export async function createCrmTicket(ticket: CrmTicket): Promise<CrmTicket> {
-  await setDocument(CRM_TICKETS_COLLECTION, ticket.id, ticket);
-  await syncTicketToPilgrimJourneyTimeline(
-    ticket,
-    `طلب خدمة جديد #${ticket.ticketNumber} (${ticket.categoryName})`,
-    `${ticket.subject} — القسم المختص: ${ticket.department}`,
-    ticket.createdByName
-  );
-  recordActivityLog({
-    adminId: ticket.createdByType === 'pilgrim' ? ticket.pilgrimNationalId : ticket.createdByName,
-    adminName: ticket.createdByName,
-    userRole: ticket.createdByType === 'pilgrim' ? 'حاج مسجل (بوابة الحاج)' : 'مركز خدمة الحجاج',
-    category: 'إدارة الحجاج',
-    action: `إنشاء طلب خدمة #${ticket.ticketNumber}`,
-    target: `${ticket.pilgrimName} (${ticket.pilgrimFileNumber})`,
-    details: `${ticket.categoryName} | ${ticket.subject} | الأولوية: ${ticket.priority}`,
-  }).catch(() => {});
-  return ticket;
+export async function createCrmTicket(
+  ticket: CrmTicket,
+  pilgrimCredentials?: { nationalId: string; registrationReference: string }
+): Promise<CrmTicket> {
+  if (ticket.createdByType === 'pilgrim') {
+    const headers = buildPilgrimApiHeaders(pilgrimCredentials);
+    if (!headers || typeof fetch !== 'function') {
+      throw new Error(SERVER_API_REQUIRED_ERROR);
+    }
+    try {
+      const res = await fetch(resolveApiUrl('/api/crm/pilgrim/tickets'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          categoryId: ticket.categoryId,
+          subject: ticket.subject,
+          description: ticket.description,
+          attachments: ticket.attachments || [],
+        }),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as { ticket?: CrmTicket };
+        if (json.ticket) return json.ticket;
+      }
+      const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errJson.error || 'تعذر إنشاء الطلب عبر الخادم.');
+    } catch (err: any) {
+      if (err instanceof Error && err.message && !err.message.toLowerCase().includes('fetch') && !err.message.includes('ECONN')) {
+        throw err;
+      }
+      throw new Error(SERVER_API_REQUIRED_ERROR);
+    }
+  }
+
+  const adminHeaders = buildAdminApiHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  try {
+    const res = await fetch(resolveApiUrl('/api/crm/staff/tickets'), {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        pilgrimId: ticket.pilgrimId,
+        pilgrimNationalId: ticket.pilgrimNationalId,
+        pilgrimName: ticket.pilgrimName,
+        pilgrimFileNumber: ticket.pilgrimFileNumber,
+        categoryId: ticket.categoryId,
+        subject: ticket.subject,
+        description: ticket.description,
+        priority: ticket.priority,
+        department: ticket.department,
+        assignedToId: ticket.assignedToId,
+        assignedToName: ticket.assignedToName,
+        attachments: ticket.attachments || [],
+      }),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { ticket?: CrmTicket };
+      if (json.ticket) return json.ticket;
+    }
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'غير مصرح بإنشاء طلب جديد في مركز الخدمة.');
+  } catch (err: any) {
+    if (err instanceof Error && err.message && !err.message.toLowerCase().includes('fetch') && !err.message.includes('ECONN')) {
+      throw err;
+    }
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
 }
 
 export async function replyToCrmTicket(
   ticket: CrmTicket,
-  message: Omit<CrmTicketMessage, 'id' | 'createdAt'>
+  message: Omit<CrmTicketMessage, 'id' | 'createdAt'>,
+  pilgrimCredentials?: { nationalId: string; registrationReference: string }
 ): Promise<CrmTicket> {
-  const updated = appendMessageToTicket(ticket, message);
-  await setDocument(CRM_TICKETS_COLLECTION, updated.id, updated);
-  if (!message.isInternalNote) {
-    await syncTicketToPilgrimJourneyTimeline(
-      updated,
-      `رد على الطلب #${updated.ticketNumber}`,
-      `${message.senderName}: ${message.body.slice(0, 120)}`,
-      message.senderName
-    );
-    if (message.senderType === 'staff' && updated.pilgrimNationalId) {
-      void dispatchAutomatedNotificationsForPilgrim(
+  if (message.senderType === 'pilgrim') {
+    const headers = buildPilgrimApiHeaders(pilgrimCredentials);
+    if (!headers || typeof fetch !== 'function') {
+      throw new Error(SERVER_API_REQUIRED_ERROR);
+    }
+    try {
+      const res = await fetch(
+        resolveApiUrl(`/api/crm/pilgrim/tickets/${encodeURIComponent(ticket.id)}/reply`),
         {
-          id: updated.pilgrimId || updated.pilgrimNationalId,
-          nationalId: updated.pilgrimNationalId,
-        },
-        [
-          {
-            eventType: 'ticket_replied',
-            title: `رد جديد على طلبك رقم #${updated.ticketNumber}`,
-            body: `${message.senderName} (${updated.department}): ${message.body.slice(0, 260)}`,
-            priority: updated.priority === 'عاجل' ? 'urgent' : 'high',
-          },
-        ]
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            body: message.body,
+            attachments: message.attachments || [],
+          }),
+        }
       );
+      if (res.ok) {
+        const json = (await res.json()) as { ticket?: CrmTicket };
+        if (json.ticket) return json.ticket;
+      }
+      const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errJson.error || 'تعذر إرسال الرد.');
+    } catch (err: any) {
+      if (err instanceof Error && err.message && !err.message.toLowerCase().includes('fetch') && !err.message.includes('ECONN')) {
+        throw err;
+      }
+      throw new Error(SERVER_API_REQUIRED_ERROR);
     }
   }
-  return updated;
+
+  const adminHeaders = buildAdminApiHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  try {
+    const res = await fetch(
+      resolveApiUrl(`/api/crm/staff/tickets/${encodeURIComponent(ticket.id)}/reply`),
+      {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          body: message.body,
+          isInternalNote: Boolean(message.isInternalNote),
+          attachments: message.attachments || [],
+        }),
+      }
+    );
+    if (res.ok) {
+      const json = (await res.json()) as { ticket?: CrmTicket };
+      if (json.ticket) return json.ticket;
+    }
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'غير مصرح بالرد على هذا الطلب.');
+  } catch (err: any) {
+    if (err instanceof Error && err.message && !err.message.toLowerCase().includes('fetch') && !err.message.includes('ECONN')) {
+      throw err;
+    }
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
 }
 
 export async function updateCrmTicketStatusAndMeta(
@@ -253,58 +318,42 @@ export async function updateCrmTicketStatusAndMeta(
   patch: {
     status?: CrmTicketStatus;
     priority?: CrmTicket['priority'];
+    subject?: string;
+    description?: string;
+    categoryId?: string;
+    categoryName?: string;
     assignedToId?: string;
     assignedToName?: string;
     attachments?: CrmTicketAttachment[];
+    reopenReason?: string;
   },
-  actorName: string
+  _actorName: string
 ): Promise<CrmTicket> {
-  const nowIso = new Date().toISOString();
-  const nextStatus = patch.status || ticket.status;
-  const statusChanged = nextStatus !== ticket.status;
-
-  const extraMessages: CrmTicketMessage[] = [];
-  if (statusChanged) {
-    extraMessages.push({
-      id: `msg_st_${Date.now().toString(36)}`,
-      senderType: 'system',
-      senderName: actorName,
-      senderRole: 'تحديث الحالة',
-      body: `تم تحديث حالة الطلب من «${ticket.status}» إلى «${nextStatus}».`,
-      isInternalNote: false,
-      createdAt: nowIso,
-    });
+  const adminHeaders = buildAdminApiHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
   }
-
-  const updated: CrmTicket = {
-    ...ticket,
-    ...patch,
-    status: nextStatus,
-    resolvedAt: nextStatus === 'تم الحل' ? ticket.resolvedAt || nowIso : ticket.resolvedAt,
-    closedAt: nextStatus === 'مغلق' ? ticket.closedAt || nowIso : ticket.closedAt,
-    messages: [...(ticket.messages || []), ...extraMessages],
-    updatedAt: nowIso,
-  };
-
-  await setDocument(CRM_TICKETS_COLLECTION, updated.id, updated);
-  if (statusChanged) {
-    await syncTicketToPilgrimJourneyTimeline(
-      updated,
-      `تحديث حالة الطلب #${updated.ticketNumber} إلى «${nextStatus}»`,
-      `الحالة السابقة: ${ticket.status}`,
-      actorName
+  try {
+    const res = await fetch(
+      resolveApiUrl(`/api/crm/staff/tickets/${encodeURIComponent(ticket.id)}`),
+      {
+        method: 'PATCH',
+        headers: adminHeaders,
+        body: JSON.stringify(patch),
+      }
     );
-    recordActivityLog({
-      adminId: actorName,
-      adminName: actorName,
-      category: 'إدارة الحجاج',
-      action: `تحديث حالة طلب خدمة #${updated.ticketNumber}`,
-      target: updated.pilgrimName,
-      previousValue: ticket.status,
-      newValue: nextStatus,
-    }).catch(() => {});
+    if (res.ok) {
+      const json = (await res.json()) as { ticket?: CrmTicket };
+      if (json.ticket) return json.ticket;
+    }
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'غير مصرح بتعديل هذا الطلب.');
+  } catch (err: any) {
+    if (err instanceof Error && err.message && !err.message.toLowerCase().includes('fetch') && !err.message.includes('ECONN')) {
+      throw err;
+    }
+    throw new Error(SERVER_API_REQUIRED_ERROR);
   }
-  return updated;
 }
 
 export async function transferCrmTicket(
@@ -317,41 +366,67 @@ export async function transferCrmTicket(
     reason: string;
   }
 ): Promise<CrmTicket> {
-  const updated = transferTicketToDepartment(ticket, params);
-  await setDocument(CRM_TICKETS_COLLECTION, updated.id, updated);
-  await syncTicketToPilgrimJourneyTimeline(
-    updated,
-    `تحويل الطلب #${updated.ticketNumber} إلى ${params.toDepartment}`,
-    `السبب: ${params.reason}`,
-    params.transferredBy
-  );
-  recordActivityLog({
-    adminId: params.transferredBy,
-    adminName: params.transferredBy,
-    category: 'إدارة الحجاج',
-    action: `تحويل طلب خدمة #${updated.ticketNumber}`,
-    target: updated.pilgrimName,
-    previousValue: ticket.department,
-    newValue: params.toDepartment,
-    details: params.reason,
-  }).catch(() => {});
-  return updated;
+  const adminHeaders = buildAdminApiHeaders();
+  if (!adminHeaders || typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  try {
+    const res = await fetch(
+      resolveApiUrl(`/api/crm/staff/tickets/${encodeURIComponent(ticket.id)}/transfer`),
+      {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          toDepartment: params.toDepartment,
+          toAssigneeId: params.toAssigneeId,
+          toAssigneeName: params.toAssigneeName,
+          reason: params.reason,
+        }),
+      }
+    );
+    if (res.ok) {
+      const json = (await res.json()) as { ticket?: CrmTicket };
+      if (json.ticket) return json.ticket;
+    }
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'غير مصرح بتحويل هذا الطلب.');
+  } catch (err: any) {
+    if (err instanceof Error && err.message && !err.message.toLowerCase().includes('fetch') && !err.message.includes('ECONN')) {
+      throw err;
+    }
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
 }
 
 export async function rateCrmTicketByPilgrim(
   ticket: CrmTicket,
   rating: number,
-  comment?: string
+  comment?: string,
+  pilgrimIdentity?: Pick<Pilgrim, 'id' | 'nationalId'> & { registrationReference?: string }
 ): Promise<CrmTicket> {
-  const cleanRating = Math.min(5, Math.max(1, Math.round(rating)));
-  const nowIso = new Date().toISOString();
-  const updated: CrmTicket = {
-    ...ticket,
-    serviceRating: cleanRating,
-    serviceRatingComment: comment ? comment.trim().slice(0, 600) : ticket.serviceRatingComment,
-    ratedAt: nowIso,
-    updatedAt: nowIso,
-  };
-  await setDocument(CRM_TICKETS_COLLECTION, updated.id, updated);
-  return updated;
+  const headers = buildPilgrimApiHeaders(pilgrimIdentity);
+  if (!headers || typeof fetch !== 'function') {
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
+  try {
+    const res = await fetch(
+      resolveApiUrl(`/api/crm/pilgrim/tickets/${encodeURIComponent(ticket.id)}/rate`),
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ rating, comment }),
+      }
+    );
+    if (res.ok) {
+      const json = (await res.json()) as { ticket?: CrmTicket };
+      if (json.ticket) return json.ticket;
+    }
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errJson.error || 'تعذر حفظ تقييم الخدمة.');
+  } catch (err: any) {
+    if (err instanceof Error && err.message && !err.message.toLowerCase().includes('fetch') && !err.message.includes('ECONN')) {
+      throw err;
+    }
+    throw new Error(SERVER_API_REQUIRED_ERROR);
+  }
 }

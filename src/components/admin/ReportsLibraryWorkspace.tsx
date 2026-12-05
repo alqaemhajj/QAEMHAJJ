@@ -53,7 +53,15 @@ import {
   subscribeToReportPresets,
   verifyServerPermission,
 } from '../../lib/governanceDb';
-import { subscribeToCollection } from '../../lib/db';
+import { createServerPollingSubscription, SECONDARY_CATALOG_POLL_MS } from '../../lib/adminApiClient';
+import { fetchJourneyRecordsMapClient } from '../../lib/pilgrimJourneyClient';
+import { subscribeToCrmTickets } from '../../lib/crmDb';
+import {
+  subscribeToOperationalBuses,
+  subscribeToOperationalFlights,
+  subscribeToOperationalGroups,
+  subscribeToOperationalHotels,
+} from '../../lib/operationsDb';
 import { paginateList } from '../../utils/performanceGuard';
 
 interface ReportsLibraryWorkspaceProps {
@@ -119,29 +127,34 @@ export const ReportsLibraryWorkspace: React.FC<ReportsLibraryWorkspaceProps> = (
     const unsubs: Array<() => void> = [];
     if (!journeyRecordsProp) {
       unsubs.push(
-        subscribeToCollection<PilgrimJourneyRecord>('pilgrim_journey_records', (rows) => {
-          const mapped: Record<string, PilgrimJourneyRecord> = {};
-          rows.forEach((r) => {
-            if (r?.pilgrimId) mapped[r.pilgrimId] = r;
-          });
-          setLiveJourneyRecords(mapped);
-        })
+        createServerPollingSubscription<PilgrimJourneyRecord[]>(
+          () => fetchJourneyRecordsMapClient(currentAdminUser),
+          (list) => {
+            const mapped: Record<string, PilgrimJourneyRecord> = {};
+            list.forEach((rec) => {
+              const key = rec.pilgrimId || rec.id;
+              if (key) mapped[key] = rec;
+            });
+            setLiveJourneyRecords(mapped);
+          },
+          { intervalMs: SECONDARY_CATALOG_POLL_MS }
+        )
       );
     }
     if (!crmTicketsProp) {
-      unsubs.push(subscribeToCollection<CrmTicket>('crm_tickets', setLiveCrmTickets));
+      unsubs.push(subscribeToCrmTickets(setLiveCrmTickets));
     }
     if (!groupsProp) {
-      unsubs.push(subscribeToCollection<OperationalGroup>('operational_groups', setLiveGroups));
+      unsubs.push(subscribeToOperationalGroups(setLiveGroups));
     }
     if (!flightsProp) {
-      unsubs.push(subscribeToCollection<OperationalFlight>('operational_flights', setLiveFlights));
+      unsubs.push(subscribeToOperationalFlights(setLiveFlights));
     }
     if (!busesProp) {
-      unsubs.push(subscribeToCollection<OperationalBus>('operational_buses', setLiveBuses));
+      unsubs.push(subscribeToOperationalBuses(setLiveBuses));
     }
     if (!hotelsProp) {
-      unsubs.push(subscribeToCollection<OperationalHotel>('operational_hotels', setLiveHotels));
+      unsubs.push(subscribeToOperationalHotels(setLiveHotels));
     }
     return () => {
       unsubs.forEach((u) => {
@@ -152,7 +165,7 @@ export const ReportsLibraryWorkspace: React.FC<ReportsLibraryWorkspaceProps> = (
         }
       });
     };
-  }, [journeyRecordsProp, crmTicketsProp, groupsProp, flightsProp, busesProp, hotelsProp]);
+  }, [journeyRecordsProp, crmTicketsProp, groupsProp, flightsProp, busesProp, hotelsProp, currentAdminUser]);
 
   const journeyRecords = journeyRecordsProp ?? liveJourneyRecords;
   const crmTickets = crmTicketsProp ?? liveCrmTickets;
